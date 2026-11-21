@@ -270,9 +270,16 @@ int main(int argc, char** argv)
         t.expect(t.nob({}), 0, {"src/extra.cpp"}, {}, "the new file is built");
         t.replace("nobcpp.cpp", "\n    app->add_source(\"src/extra.cpp\");", "");
         t.expect(t.nob({}), 0, {"debug: built"}, {}, "and removed from the build again");
+        t.check(fs::exists(t.dir() / "build/debug/obj/app/src/extra.cpp.o"),
+                "a source only left out of the build keeps its object (conditional targets come back)");
+        t.replace("nobcpp.cpp", "    app->link(greeter);", "    app->link(greeter);\n    app->add_source(\"src/extra.cpp\");");
+        t.expect(t.nob({}), 0, {"build/debug/app"}, {"src/extra.cpp"}, "and is not recompiled when it comes back");
+        t.replace("nobcpp.cpp", "\n    app->add_source(\"src/extra.cpp\");", "");
+        fs::remove(t.dir() / "src/extra.cpp");
+        t.expect(t.nob({}), 0, {"debug: built"}, {}, "a deleted source");
         t.check(!fs::exists(t.dir() / "build/debug/obj/app/src/extra.cpp.o") &&
                     fs::exists(t.dir() / "build/debug/obj/app/src/app/main.cpp.o"),
-                "the object of a removed source is deleted, the others stay");
+                "the object of a deleted source is deleted, the others stay");
         t.expect(t.nob({"cleanall"}), 0, {"removed build"}, {}, "cleanall");
         t.expect(t.nob({"stats"}), 0, {"no timing data"}, {}, "removes the history too");
     }
@@ -294,6 +301,86 @@ int main(int argc, char** argv)
         t.set_dir(original);
         t.expect(t.nob({}), 0, {"everything up to date"}, {"rebuilding"},
                  "and the original is not affected");
+    }
+
+    if (t.begin("features", "tests/fixtures/features"))
+    {
+        t.expect(t.nob({"run", "feat"}), 0, {"mode=plain kern=6 gpu=1 sub=42 openmp=no"}, {},
+                 "options, second language, object from a command, subproject");
+        t.check(fs::exists(t.dir() / "build/debug/libfeat.a") && fs::exists(t.dir() / "build/debug/feat") &&
+                    fs::exists(t.dir() / "build/debug/obj/feat.lib") && fs::exists(t.dir() / "build/debug/obj/feat.exe"),
+                "a library and an executable can share a name");
+
+        // the bug that cost ASTra a benchmark: only the command's object changes
+        t.write("gpu/value.hpp", "#pragma once\n#define GPU_VALUE 2\n");
+        t.expect(t.nob({"run", "feat"}), 0, {"gpu=2"}, {"gpu=1"},
+                 "a changed object from a command is archived and relinked");
+        t.write("kernels/kern.hpp", "#pragma once\n#define KERN_FACTOR 5\n");
+        t.expect(t.nob({"run", "feat"}), 0, {"kernels/scale.kern", "kern=10"}, {},
+                 "headers of a second language's files are tracked");
+        t.expect(t.nob({}), 0, {"everything up to date"}, {}, "and nothing is rebuilt afterwards");
+
+        t.expect(t.nob({"--mode", "fancy", "run", "feat"}), 0, {"mode=fancy"}, {}, "--name value");
+        t.expect(t.nob({"run", "feat", "--mode=loud"}), 0, {"mode=loud"}, {}, "--name=value, anywhere");
+        t.expect(t.nob({"--moed=x"}), 2, {"unknown option '--moed'", "listed by help"}, {}, "unknown options are errors");
+        t.expect(t.nob({"--moed", "fancy"}), 2, {"unknown option '--moed'"}, {"unknown command"},
+                 "also with a separate value");
+        {
+            using V = std::vector<std::string>;
+            V linker = {"c++", "a.o", "-z", "relro", "-z", "now", "-Wl,-rpath,x", "-Wl,-rpath,x", "-lm", "-lm",
+                        "-fopenmp", "-fopenmp", "-Isrc", "-Isrc", "-isystem", "inc", "-isystem", "inc", "-o", "app"};
+            V want = {"c++", "a.o", "-z", "relro", "-z", "now", "-Wl,-rpath,x", "-Wl,-rpath,x", "-lm", "-lm",
+                      "-fopenmp", "-Isrc", "-isystem", "inc", "-o", "app"};
+            V got = nob::dedupe_flags(linker);
+            t.check(got == want, "dedupe only removes repeated standalone switches", nob::join(got, " "));
+        }
+        t.expect(t.nob({"help"}), 0, {"build script options:", "--mode VALUE", "how the app greets (default: plain)",
+                                      "--openmp, --no-openmp"}, {}, "help lists the script's options");
+
+        t.expect(t.nob({"-v", "--openmp", "run", "feat"}), 0, {"openmp=yes", "probe "}, {},
+                 "try_compile, --flag");
+        auto verbose = t.nob({"-v", "--openmp", "rebuild"});
+        auto count = [](const std::string& text, const std::string& what) {
+            size_t n = 0;
+            for (size_t p = text.find(what); p != std::string::npos; p = text.find(what, p + 1)) ++n;
+            return n;
+        };
+        std::string link_line, compile_line;
+        {
+            std::istringstream ss(verbose.output);
+            std::string line;
+            while (std::getline(ss, line))
+            {
+                if (line.find("-o build/debug/feat") != std::string::npos) link_line = line;
+                if (line.find("src/lib/feat.cpp") != std::string::npos && line.find(" -c ") != std::string::npos)
+                    compile_line = line;
+            }
+        }
+        t.check(count(link_line, "-fopenmp") == 1, "-fopenmp of a compile flag reaches the link line", link_line);
+        t.check(count(compile_line, "-fopenmp") == 1, "duplicate flags are removed", compile_line);
+        t.check(verbose.output.find("probe ") == std::string::npos, "try_compile results are cached", verbose.output);
+
+        fs::create_directories(fs::absolute("tests/tmp/pkgconfig"));
+        std::ofstream(fs::absolute("tests/tmp/pkgconfig/nobcpp-omp.pc"))
+            << "Name: nobcpp-omp\nDescription: test\nVersion: 1\nCflags: -fopenmp -DNOBCPP_OMP=1\nLibs: -lm\n";
+        nob::set_env("PKG_CONFIG_PATH", fs::absolute("tests/tmp/pkgconfig").string().c_str());
+        auto pc = t.nob({"-v", "--pc", "rebuild"});
+        std::string pc_link;
+        {
+            std::istringstream ss(pc.output);
+            std::string line;
+            while (std::getline(ss, line))
+                if (line.find("-o build/debug/feat") != std::string::npos) pc_link = line;
+        }
+        t.check(pc_link.find("-fopenmp") != std::string::npos && pc_link.find("-lm") != std::string::npos,
+                "pkg-config: -fopenmp from --cflags is linked too", pc_link);
+
+        if (nob::run_capture({"clang++", "--version"}).started)
+        {
+            t.expect(t.nob({"--cxx", "clang++", "run", "feat"}), 0, {"gpu=2"}, {}, "--cxx clang++");
+            t.check(fs::exists(t.dir() / "build/debug-clang++/feat") && fs::exists(t.dir() / "build/debug/feat"),
+                    "another compiler gets its own build directory");
+        }
     }
 
     if (t.begin("shared_lib", "examples/02_shared_lib"))
@@ -325,19 +412,45 @@ int main(int argc, char** argv)
 
     if (t.begin("profiles", "examples/04_profiles_and_tests"))
     {
-        t.expect(t.nob({"run", "unit_tests"}), 0, {"all tests passed"}, {}, "unit tests pass");
-        t.expect(t.nob({"run", "app", "--", "12"}), 0, {"[debug] 12! = 479001600"}, {},
-                 "run passes arguments");
+        t.expect(t.nob({"run", "unit_tests"}), 0, {"all tests passed"}, {"src/app/main.cpp"},
+                 "unit tests pass without building unrelated executables");
+        t.check(!fs::exists(t.dir() / "build/debug/app"),
+                "'run unit_tests' does not build 'app'");
+        t.expect(t.nob({"run", "app", "--", "12"}), 0, {"[debug] 12! = 479001600"},
+                 {"test_mathlib.cpp"}, "run passes arguments and reuses built libraries");
+        t.check(fs::exists(t.dir() / "build/debug/obj/unit_tests/tests/test_main.cpp.o"),
+                "partial build keeps objects of other targets");
         t.expect(t.nob({"run"}), 2, {"several executables"}, {},
                  "run asks which executable");
-        t.expect(t.nob({"release", "lto", "run", "app"}), 0, {"[release]", "release+lto: built"},
-                 {}, "profiles combine");
+
+        // Explicit `build <target>`, shorthand `<profile> <target>`, and `rebuild <target>`
+        t.expect(t.nob({"release", "mathlib"}), 0, {"src/mathlib/mathlib.cpp", "built 2/2"},
+                 {"src/app/main.cpp", "test_mathlib.cpp"},
+                 "shorthand '<profile> <target>' builds only that target");
+        t.check(!fs::exists(t.dir() / "build/release/app") &&
+                    !fs::exists(t.dir() / "build/release/unit_tests"),
+                "building mathlib leaves executables unbuilt");
+        t.expect(t.nob({"rebuild", "app"}), 0, {"src/app/main.cpp", "built 4/4"},
+                 {"test_mathlib.cpp"}, "'rebuild <target>' rebuilds only that target and its deps");
+        t.check(fs::exists(t.dir() / "build/debug/unit_tests"),
+                "'rebuild app' does not delete other executables");
+
+        t.expect(t.nob({"release", "lto", "run", "app"}), 0, {"[release]", "release+lto: built 4/4"},
+                 {"test_mathlib.cpp"}, "profiles combine");
         t.expect(t.nob({"-p", "strict,release", "stats"}), 0, {"no timing data"}, {},
                  "stats per profile");
         t.expect(t.nob({"release", "lto", "stats"}), 0,
+                 {"src/mathlib/mathlib.cpp", "sum of job times", "last build",
+                  "critical path", "best case"},
+                 {}, "stats reports partial build times");
+        t.expect(t.nob({"release", "lto"}), 0, {"release+lto: built 3/7"}, {},
+                 "full build builds only the remaining targets");
+        t.expect(t.nob({"release", "lto", "rebuild"}), 0, {"release+lto: built 7/7"}, {},
+                 "full rebuild builds all targets");
+        t.expect(t.nob({"release", "lto", "stats"}), 0,
                  {"src/mathlib/mathlib.cpp", "sum of job times", "last full build",
                   "critical path", "best case"},
-                 {}, "stats lists jobs and build times");
+                 {}, "stats lists jobs and full build times");
         // only a handful of jobs: the best case must not claim to use 64 threads
         t.expect(t.nob({"-j64", "release", "lto", "stats"}), 0, {"best case"}, {"-j64"},
                  "the best case never uses more threads than there are jobs");
@@ -377,38 +490,61 @@ int main(int argc, char** argv)
                "Cflags: -I/nonexistent/fake/include -DNOBCPP_FAKE=7\nLibs: -lm\n";
         nob::set_env("NOBCPP_TEST_REPO", repo.string().c_str());
         nob::set_env("NOBCPP_CACHE", cache.string().c_str());
+
+        // Lazy fetch() and pkg_config(): non-build commands must work offline even before
+        // anything is fetched and even when pkg-config can't find the package
+        nob::set_env("PKG_CONFIG_PATH", "");
+        t.expect(t.nob({"--offline", "help"}), 0, {"usage:"}, {"fetching", "pkg-config"},
+                 "help is lazy: no fetch and no pkg-config");
+        t.expect(t.nob({"--offline", "tree"}), 0, {"greetlib", "nobcpp-fake"}, {"fetching"},
+                 "tree is lazy: no fetch and no pkg-config");
+        t.expect(t.nob({"--offline", "clean"}), 0, {"removed build/debug"}, {"fetching"},
+                 "clean is lazy: no fetch and no pkg-config");
+        t.check(!fs::exists(t.dir() / "nobcpp.lock") && !fs::exists(cache),
+                "non-build commands do not write nobcpp.lock or touch the cache");
+
+        // A standalone target that doesn't link fetched/pkg-config deps builds completely offline
+        fs::create_directories(t.dir() / "src/tool");
+        t.write("src/tool/tool.cpp", "#include <iostream>\nint main() { std::cout << \"tool ok\\n\"; }\n");
+        t.replace("nobcpp.cpp", "    return b.run();",
+                  "    b.executable(\"tool\", \"src/tool\");\n    return b.run();");
+        t.expect(t.nob({"--offline", "run", "tool"}), 0, {"tool ok"}, {"fetching"},
+                 "building an independent target skips unused fetch/cmake/pkg-config deps");
+        t.check(!fs::exists(t.dir() / "nobcpp.lock") && !fs::exists(cache),
+                "independent target build leaves unused deps unfetched");
+
         nob::set_env("PKG_CONFIG_PATH", (tmp / "pkgconfig").string().c_str());
 
-        t.expect(t.nob({"run"}), 0,
+        t.expect(t.nob({"run", "app"}), 0,
                  {"fetching greetlib", "greetlib (cmake, main", "Debug) ready in",
                   "hello from greetlib v1, extra, fake=7, imported=1"},
                  {}, "fetches, builds with cmake, imports flags, pkg-config, nob-built sources");
         auto lock = nob::read_file(t.dir() / "nobcpp.lock");
         t.check(lock && lock->find("greetlib\t" + repo.string() + "\tmain\t" + v1) != std::string::npos,
                 "nobcpp.lock pins the branch to its commit", lock.value_or("no nobcpp.lock"));
-        t.expect(t.nob({"run"}), 0, {"everything up to date", "greetlib v1"},
+        t.expect(t.nob({"run", "app"}), 0, {"everything up to date", "greetlib v1"},
                  {"fetching", "ready in"}, "second build: no fetch, no cmake, no compile");
 
         t.write("../../repos/greetlib/src/version.hpp", "#define GREETLIB_VERSION \"v2\"\n");
         git({"commit", "-q", "-am", "v2"});
-        t.expect(t.nob({"run"}), 0, {"greetlib v1"}, {"fetching"},
+        t.expect(t.nob({"run", "app"}), 0, {"greetlib v1"}, {"fetching"},
                  "a new upstream commit is ignored, the lockfile wins");
-        t.expect(t.nob({"update", "run"}), 0,
+        t.expect(t.nob({"update", "run", "app"}), 0,
                  {"nobcpp.lock: greetlib main", "(was " + v1.substr(0, 12) + ")", "fetching greetlib",
                   "greetlib v2"},
                  {}, "'update' moves the branch to its new commit");
-        t.expect(t.nob({"--offline", "run"}), 0, {"greetlib v2"}, {"fetching"},
+        t.expect(t.nob({"--offline", "run", "app"}), 0, {"greetlib v2"}, {"fetching"},
                  "--offline works with everything in the cache");
-        t.expect(t.nob({"release", "run"}), 0, {"Release) ready in", "greetlib v2"}, {"fetching"},
+        t.expect(t.nob({"release", "run", "app"}), 0, {"Release) ready in", "greetlib v2"}, {"fetching"},
                  "another build type builds the dependency again, from the cached sources");
 
         fs::remove_all(cache, ec);
-        t.expect(t.nob({"--offline", "run"}), 1, {"not downloaded yet and --offline is set"}, {},
+        t.expect(t.nob({"--offline", "run", "app"}), 1, {"not downloaded yet and --offline is set"}, {},
                  "--offline fails cleanly when sources are missing");
 
         t.replace("nobcpp.cpp", ".targets = {\"greetlib::greetlib\"}",
                   ".targets = {\"greetlib::greetlib\"}, .options = {\"GREETLIB_LOUD=ON\"}");
-        t.expect(t.nob({"run"}), 0, {"fetching greetlib", "ready in", "HELLO FROM GREETLIB v2"}, {},
+        t.expect(t.nob({"run", "app"}), 0, {"fetching greetlib", "ready in", "HELLO FROM GREETLIB v2"}, {},
                  "changing a cmake option rebuilds the dependency");
 
         // updates by name, stale lockfile entries, cache cleanup
@@ -443,9 +579,107 @@ int main(int argc, char** argv)
                  "'cleancache 0' deletes everything this project doesn't use");
         t.check(fs::exists(current_src), "sources of the current project are never deleted");
 
+        // CRLF line endings in nobcpp.lock (e.g. git core.autocrlf on Windows) must still parse
+        if (auto lock3 = nob::read_file(t.dir() / "nobcpp.lock"))
+        {
+            std::string crlf;
+            for (char ch : *lock3)
+            {
+                if (ch == '\n') crlf += "\r\n";
+                else crlf += ch;
+            }
+            t.write("nobcpp.lock", crlf);
+        }
+        t.expect(t.nob({"--offline", "run", "app"}), 0, {"HELLO FROM GREETLIB v2"}, {"fetching"},
+                 "CRLF nobcpp.lock still resolves the pinned commit");
+
         t.replace("nobcpp.cpp", "greetlib::greetlib\"}", "greetlib::nope\"}");
         t.expect(t.nob({}), 1, {"dependency greetlib", "cmake import failed", "full log:"}, {},
                  "a broken dependency is reported with its log");
+    }
+
+    if (t.begin("regressions", "examples/01_basic"))
+    {
+        // CLI option prefix matching must not silently accept unknown flags
+        t.expect(t.nob({"--cxxflags"}), 2, {"unknown option '--cxxflags'"}, {},
+                 "--cxxflags is rejected instead of matching --cxx");
+        t.expect(t.nob({"-pedantic"}), 2, {"unknown option '-pedantic'"}, {},
+                 "-pedantic is rejected instead of matching -p");
+        t.expect(t.nob({"--colorize"}), 2, {"unknown option '--colorize'"}, {},
+                 "--colorize is rejected instead of matching --color");
+        t.expect(t.nob({"-j8x"}), 2, {"invalid job count '8x'"}, {},
+                 "-j8x is rejected as an invalid job count");
+
+        // Corrupted cache (invalid numbers + CRLF) must recover instead of throwing
+        t.expect(t.nob({}), 0, {"built 5/5"}, {}, "initial build");
+        t.write("build/debug/.nobcpp_cache",
+                "nobcpp-cache 2\r\nE\tnot_hex\tbad_stamp\tbad_sec\tbuild/debug/app\tapp\r\n");
+        t.expect(t.nob({}), 0, {"built 5/5"}, {"std::"},
+                 "corrupted cache recovers cleanly without crashing");
+
+        // Cross-target codegen command: compiles must wait for linked target's commands
+        // on clean builds, and recompile in the same build when the generated header updates
+        t.write("gen_value.hpp.in", "#pragma once\n#define GEN_VALUE 111\n");
+        t.write("src/app/main.cpp",
+                "#include \"greeter.hpp\"\n#include \"gen_value.hpp\"\n#include <iostream>\n"
+                "int main() { std::cout << greet(\"gen\") << \" \" << GEN_VALUE << \"\\n\"; }\n");
+        t.replace("nobcpp.cpp", "    return b.run();",
+                  "    auto codegen = b.custom(\"codegen\");\n"
+                  "    auto gen_dir = b.output_dir() / \"gen\";\n"
+                  "    codegen->add_copy(\"gen_value.hpp.in\", gen_dir / \"gen_value.hpp\")\n"
+                  "            .include_dir(gen_dir);\n"
+                  "    app->link(codegen);\n"
+                  "    return b.run();");
+        t.expect(t.nob({"rebuild"}), 0, {"debug: built"}, {},
+                 "clean parallel build waits for linked target's generated header");
+        t.expect(t.nob({"run"}), 0, {"Hello, gen! 111"}, {},
+                 "executable sees initial generated header value");
+        t.write("gen_value.hpp.in", "#pragma once\n#define GEN_VALUE 222\n");
+        t.expect(t.nob({"run"}), 0, {"Hello, gen! 222"}, {},
+                 "updating codegen input recompiles includers in the same build");
+
+        // Transitive link_flags order: imported static lib A depending on imported static lib B
+        // must appear as [libA, libB] on the link line (GNU ld resolves left to right)
+        if (!nob::target_windows)
+        {
+            fs::create_directories(t.dir() / "prebuilt");
+            t.write("prebuilt/b.cpp", "int prebuilt_b() { return 40; }\n");
+            t.write("prebuilt/a.cpp", "int prebuilt_b(); int prebuilt_a() { return prebuilt_b() + 2; }\n");
+            auto tc = nob::detect_toolchain(nob::default_compiler());
+            std::string pre = (t.dir() / "prebuilt").string();
+            auto run_cmd = [&](std::vector<std::string> cmd) {
+                return nob::run_capture(cmd).exit_code == 0;
+            };
+            std::vector<std::string> cc_a = tc->cxx;
+            nob::append(cc_a, {"-c", pre + "/a.cpp", "-o", pre + "/a.o"});
+            std::vector<std::string> cc_b = tc->cxx;
+            nob::append(cc_b, {"-c", pre + "/b.cpp", "-o", pre + "/b.o"});
+            bool built_archives = run_cmd(cc_a) && run_cmd(cc_b) &&
+                                  run_cmd({tc->ar, "rcs", pre + "/libpre_a.a", pre + "/a.o"}) &&
+                                  run_cmd({tc->ar, "rcs", pre + "/libpre_b.a", pre + "/b.o"});
+            t.check(built_archives, "built prebuilt test archives");
+            t.write("src/app/main.cpp",
+                    "#include \"gen_value.hpp\"\n#include <iostream>\n"
+                    "int prebuilt_a();\n"
+                    "int main() { std::cout << \"ans=\" << prebuilt_a() << \"\\n\"; }\n");
+            t.replace("nobcpp.cpp", "    app->link(codegen);",
+                      "    auto imp_b = b.header_lib(\"imp_b\");\n"
+                      "    imp_b->public_flags.link_flags.push_back(\"prebuilt/libpre_b.a\");\n"
+                      "    auto imp_a = b.header_lib(\"imp_a\");\n"
+                      "    imp_a->public_flags.link_flags.push_back(\"prebuilt/libpre_a.a\");\n"
+                      "    imp_a->link(imp_b);\n"
+                      "    app->link(codegen).link(imp_a);");
+            t.expect(t.nob({"run"}), 0, {"ans=42"}, {},
+                     "transitive link_flags are ordered dependents before dependencies");
+        }
+
+        // Cyclic target dependencies report an error instead of stack-overflowing
+        t.replace("nobcpp.cpp", "    app->link(greeter);",
+                  "    app->link(greeter);\n    greeter->link(app);");
+        t.expect(t.nob({}), 1, {"cyclic target dependency:"}, {},
+                 "cyclic target dependency fails cleanly with an error");
+        t.expect(t.nob({"tree"}), 0, {"(cycle)"}, {},
+                 "'tree' handles cycles without crashing");
     }
 
     return t.summary();
