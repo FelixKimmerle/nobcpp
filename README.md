@@ -107,6 +107,72 @@ Deleting a line in `nobcpp.lock` has the same effect as `update <name>`; deletin
 The source cache is shared by all projects and only grows. `./nobcpp cleancache` deletes sources no project used for 30 days (`cleancache 7` for a week, `cleancache 0` for everything the current project doesn't use); the current project's sources are always kept. Builds of dependencies live in the project's `build/_deps/` and go with `cleanall`.
 
 
+## Build script features
+
+### Options of your own
+
+```cpp
+const std::string gpu = b.option("gpu", "auto", "GPU backend: auto, hip, cuda or none");
+const bool openmp = b.flag("openmp", true, "use OpenMP");
+```
+
+`./nobcpp --gpu hip --no-openmp release` (also `--gpu=hip`, `--openmp=false`). `help` lists them under *build script options*, unknown options are still errors.
+
+### Compile probes
+
+```cpp
+if (b.try_compile("#include <omp.h>\nint main() { return omp_get_max_threads(); }", {"-fopenmp"}))
+    lib->flags.compile_flags.push_back("-fopenmp");
+```
+
+Like CMake's `check_cxx_source_compiles`: compiles (and links, unless the third argument is `false`) with the active compiler and `b.flags.std`. Results are cached in `build/probes/` per compiler, flags and source, so probes cost nothing after the first run. Failed probes leave their compiler output in a `.log` next to it.
+
+### Other compilers (HIP, CUDA, ...)
+
+```cpp
+b.add_language({.extensions = {".cu"}, .compiler = {"hipcc"}, .flags = {"-x", "hip", "--offload-arch=gfx1201"}});
+auto kernels = b.static_lib("kernels", "gpu");   // picks up gpu/*.cu
+kernels->link_lib("amdhip64");
+```
+
+Register the language before adding sources. Its files are compiled with a gcc style command line (`-c`, `-o`, `-MD -MF`), so headers they include are tracked like for C++ (works with `hipcc` and `nvcc`). The target's `-std`, `-O`, `-g`, `-D`, `-I` and `-isystem` are passed along (`.inherit_flags = false` to stop that), warnings, sanitizers and raw compile flags are not. Objects are linked by the C++ compiler, runtime libraries go into `link_lib` / `link_flags`.
+
+### Objects from commands
+
+```cpp
+auto obj = b.output_dir() / "gpu.o";
+lib->add_command({"hipcc", "-c", "gpu/kernels.hip", "-o", obj.string()}, {"gpu/kernels.hip"}, {obj});
+lib->add_object(obj);   // archived into the library (linked into an executable / shared library)
+```
+
+The archive or link waits for the command and reruns whenever the object changes. On a `custom` target the object goes into everything that links it. Files among `link_flags` are link inputs too: when one changes, the link reruns.
+
+### Flags on the link line
+
+Flags that matter for compiling and linking (`-fopenmp`, `-pthread`, `-fsanitize=...`, `-flto`, `--coverage`, ...) given as compile flags are put on the link line as well, also those from pkg-config's `--cflags`. Repeated switches are removed from command lines; libraries, files and `-Wl,` keep their order and repetitions.
+
+### Subprojects
+
+A project that others use together with its build logic offers a function that takes a `nob::Scope`, in a header:
+
+```cpp
+// ASTra/astra_build.hpp
+inline std::shared_ptr<nob::Target> add_astra(nob::Scope s)
+{
+    auto lib = s.static_lib("astra", "src");             // ASTra/src
+    lib->include_dir("include");                         // ASTra/include
+    if (s.build().flag("openmp", true, "use OpenMP")) lib->public_flags.compile_flags.push_back("-fopenmp");
+    return lib;
+}
+```
+
+ASTra's own `nobcpp.cpp` calls `add_astra(b.scope("."))`, another project `add_astra(b.scope("../ASTra"))` and lists `"../ASTra/astra_build.hpp"` in the dependencies of `rebuild_self`. Relative paths given to a scope's targets (sources, include directories, objects, copies) are relative to its root; command arguments are passed unchanged, `s.path("gpu/x.hip")` makes them relative to the root. Options, probes and target names are shared by all scopes.
+
+### Names, compilers and build directories
+
+- A library and an executable may share a name (`libastra.a` and `astra`); `run astra` runs the executable.
+- A compiler chosen with `--cxx` gets its own build directory (`build/release-clang++`), so comparing gcc and clang never mixes or overwrites outputs. `b.compiler_in_build_dir = true` adds the default compiler too.
+
 ## Tests
 
 ```sh

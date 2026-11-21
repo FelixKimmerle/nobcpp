@@ -101,6 +101,14 @@ inline std::string str_lower(std::string s)
     return s;
 }
 
+inline void strip_cr(std::string& s)
+{
+    if (!s.empty() && s.back() == '\r')
+    {
+        s.pop_back();
+    }
+}
+
 inline std::vector<std::string> split(const std::string& s, char delim)
 {
     std::vector<std::string> parts;
@@ -1017,6 +1025,56 @@ inline void warn_once(const std::string& message)
     }
 }
 
+// Flags that matter when compiling and when linking (gcc/clang): given as a compile flag
+// they are put on the link line as well.
+inline bool compile_and_link_flag(const std::string& a)
+{
+    return a.starts_with("-fopenmp") || a == "-pthread" || a.starts_with("-fsanitize") ||
+           a.starts_with("-fno-sanitize") || a.starts_with("-flto") || a == "-m32" || a == "-m64" ||
+           a == "--coverage" || a == "-fprofile-arcs" || a.starts_with("-fprofile-generate") ||
+           a.starts_with("-fprofile-use");
+}
+
+// Removes repeated switches (-fopenmp from the script and from OpenBLAS, the same -D or
+// -isystem from two libraries). Only flags known to stand alone are touched, everything
+// else (libraries, files, -Wl,..., options with a separate value like "-z now") keeps
+// its order and repetitions: the linker depends on them.
+inline std::vector<std::string> dedupe_flags(const std::vector<std::string>& args)
+{
+    auto standalone = [](const std::string& a) {
+        if (a.starts_with("-Wl,") || a.starts_with("-Wa,") || a.starts_with("-Wp,")) return false;
+        bool gcc = a.starts_with("-f") || a.starts_with("-W") || a.starts_with("-m") ||
+                   a.starts_with("-O") || a.starts_with("-g") || a.starts_with("-std=") ||
+                   a == "-pthread" || a == "-c" || a == "-MMD" || a == "-MD" || a == "-shared" ||
+                   (a.size() > 2 && (a.starts_with("-D") || a.starts_with("-I")));
+        // msvc options carry their value in the same token; /link starts the linker part
+        bool msvc = a.size() > 1 && a[0] == '/' && a.find('/', 1) == std::string::npos && a != "/link";
+        return gcc || msvc;
+    };
+    std::vector<std::string> out;
+    std::set<std::string> seen;
+    for (size_t i = 0; i < args.size(); ++i)
+    {
+        const std::string& a = args[i];
+        if ((a == "-isystem" || a == "/external:I" || a == "-I" || a == "-D") && i + 1 < args.size())
+        {
+            if (seen.insert(a + '\n' + args[i + 1]).second)
+            {
+                out.push_back(a);
+                out.push_back(args[i + 1]);
+            }
+            ++i;
+            continue;
+        }
+        if (standalone(a) && !seen.insert(a).second)
+        {
+            continue;
+        }
+        out.push_back(a);
+    }
+    return out;
+}
+
 struct Toolchain
 {
     std::vector<std::string> cxx; // optional launcher (e.g. ccache) + compiler
@@ -1140,7 +1198,7 @@ struct Toolchain
         }
         append(out, sanitizers(f));
         append(out, f.compile_flags);
-        return out;
+        return dedupe_flags(out);
     }
 
     std::vector<std::string> compile_command(const Flags& f, const std::string& src,
@@ -1208,10 +1266,15 @@ struct Toolchain
             }
         }
         append(cmd, sanitizers(f));
+        // -fopenmp, -pthread, ... given as compile flags are needed when linking too
+        for (const auto& flag : f.compile_flags)
+        {
+            if (compile_and_link_flag(flag)) cmd.push_back(flag);
+        }
         append(cmd, f.link_flags);
         for (const auto& lib : f.libs) cmd.push_back("-l" + lib);
         append(cmd, {"-o", out});
-        return cmd;
+        return dedupe_flags(cmd);
     }
 
     std::vector<std::string> archive_command(const std::vector<std::string>& objs,
@@ -1313,11 +1376,33 @@ inline std::string default_compiler()
 // Targets
 // ----------------------------------------------------------------------------------
 
+// Extensions add_sources() picks up: C++ plus those of Build::add_language().
+inline std::set<std::string>& source_extensions()
+{
+    static std::set<std::string> exts = {".cpp", ".cc", ".cxx", ".c++"};
+    return exts;
+}
+
 inline bool is_cpp_source(const fs::path& p)
 {
-    static const std::set<std::string> exts = {".cpp", ".cc", ".cxx", ".c++"};
-    return exts.contains(p.extension().string());
+    return source_extensions().contains(p.extension().string());
 }
+
+// A compiler for other source files, e.g. GPU code:
+//     b.add_language({.extensions = {".cu"}, .compiler = {"hipcc"}, .flags = {"--offload-arch=gfx1201"}});
+// Files with these extensions are picked up by add_sources() and compiled with `compiler`
+// (gcc style command line: -c, -o, and -MD -MF for automatic header tracking, which
+// hipcc and nvcc support), then linked like any object with the C++ compiler. The
+// target's -std, -O, -g, -D, -I and -isystem are passed along unless `inherit_flags`
+// is false; warnings, sanitizers and raw compile_flags are not, other compilers often
+// reject them. Runtime libraries go into the target's flags.libs / link_flags.
+struct Language
+{
+    std::vector<std::string> extensions{};
+    std::vector<std::string> compiler{};
+    std::vector<std::string> flags{};
+    bool inherit_flags = true;
+};
 
 inline std::vector<fs::path> find_files_all(const fs::path& dir)
 {
@@ -1330,6 +1415,37 @@ inline std::vector<fs::path> find_files_all(const fs::path& dir)
     std::sort(found.begin(), found.end());
     return found;
 }
+
+class Fetched;
+
+// A lazy path inside a fetched dependency (returned by Fetched::dir() and *fetched / "sub").
+// Passing it to Target/Build methods defers fetching until a build actually needs it;
+// converting it to std::filesystem::path resolves (and downloads if needed) on demand.
+class FetchedPath
+{
+  public:
+    FetchedPath(std::shared_ptr<Fetched> dep, fs::path sub = {})
+        : dep_(std::move(dep)), sub_(std::move(sub))
+    {
+    }
+
+    FetchedPath operator/(const fs::path& sub) const
+    {
+        return FetchedPath(dep_, sub_.empty() ? sub : sub_ / sub);
+    }
+
+    const std::shared_ptr<Fetched>& fetched() const { return dep_; }
+    const fs::path& subpath() const { return sub_; }
+
+    fs::path resolve() const;
+    operator fs::path() const;
+    std::string string() const;
+    std::string generic_string() const;
+
+  private:
+    std::shared_ptr<Fetched> dep_;
+    fs::path sub_;
+};
 
 class Target
 {
@@ -1344,12 +1460,51 @@ class Target
     std::string origin;
     // File name of the output instead of the platform default ("libfoo.so", "foo.exe").
     std::string output_name;
+    // Relative paths given to this target (sources, include dirs, objects, copies) are
+    // relative to this directory, see Build::scope(). Empty: the working directory.
+    fs::path base;
+
+    fs::path at(const fs::path& p) const
+    {
+        return base.empty() || p.is_absolute() ? p : (base / p).lexically_normal();
+    }
+
+    // An object file that becomes part of this target: archived into a static library,
+    // linked into an executable / shared library, or, for a custom or header only target,
+    // linked into everything that links it. If a command of any target produces it, the
+    // archive / link waits for that command and reruns whenever it changes.
+    Target& add_object(const fs::path& object)
+    {
+        objects_.push_back(display_path(at(object)));
+        return *this;
+    }
+
+    const std::vector<std::string>& objects() const
+    {
+        return objects_;
+    }
 
     struct Command
     {
         std::vector<std::string> args; // empty: copy inputs[0] to outputs[0]
         std::vector<std::string> inputs;
         std::vector<std::string> outputs;
+    };
+
+    struct DeferredPath
+    {
+        enum class Kind
+        {
+            Source,
+            SourcesDir,
+            IncludeDir,
+            Copy
+        };
+        Kind kind;
+        FetchedPath path;
+        fs::path dest{};
+        bool flag1 = true;
+        bool flag2 = false;
     };
 
     // A build step nobcpp knows nothing about (shader compilers, code generators...):
@@ -1368,17 +1523,24 @@ class Target
 
     // Copies a file (e.g. a resource next to the executable), whenever it changed.
     // A directory copies every file below it.
-    Target& add_copy(const fs::path& from, const fs::path& to)
+    Target& add_copy(const fs::path& from_path, const fs::path& to)
     {
+        fs::path from = at(from_path);
         if (fs::is_directory(from))
         {
-            for (const auto& f : find_files_all(from))
+            for (const auto& f : find_files_all(from)) // already resolved
             {
-                add_copy(f, to / f.lexically_relative(from));
+                commands_.push_back({{}, {display_path(f)}, {display_path(to / f.lexically_relative(from))}});
             }
             return *this;
         }
         commands_.push_back({{}, {display_path(from)}, {display_path(to)}});
+        return *this;
+    }
+
+    Target& add_copy(const FetchedPath& from, const fs::path& to)
+    {
+        deferred_paths_.push_back({DeferredPath::Kind::Copy, from, to, true, false});
         return *this;
     }
 
@@ -1392,8 +1554,9 @@ class Target
 
     // Adds all C++ sources below `dir` (sorted, so the link order is deterministic) and
     // makes `dir` a public include directory.
-    Target& add_sources(const fs::path& dir, bool recursive = true)
+    Target& add_sources(const fs::path& dir_path, bool recursive = true)
     {
+        const fs::path dir = at(dir_path);
         std::vector<fs::path> found;
         std::error_code ec;
         if (recursive)
@@ -1412,17 +1575,30 @@ class Target
                             ec.message());
         }
         std::sort(found.begin(), found.end());
+        // `dir` is already resolved against base: add as is
         for (const auto& f : found)
         {
-            add_source(f);
+            sources_.push_back(f.lexically_normal());
         }
-        include_dir(dir);
+        add_include_dir(dir, true, false);
+        return *this;
+    }
+
+    Target& add_sources(const FetchedPath& dir, bool recursive = true)
+    {
+        deferred_paths_.push_back({DeferredPath::Kind::SourcesDir, dir, {}, recursive, false});
         return *this;
     }
 
     Target& add_source(const fs::path& file)
     {
-        sources_.push_back(file.lexically_normal());
+        sources_.push_back(at(file).lexically_normal());
+        return *this;
+    }
+
+    Target& add_source(const FetchedPath& file)
+    {
+        deferred_paths_.push_back({DeferredPath::Kind::Source, file, {}, true, false});
         return *this;
     }
 
@@ -1436,6 +1612,13 @@ class Target
     // report warnings inside them (-isystem / /external:I).
     Target& include_dir(const fs::path& dir, bool is_public = true, bool system = false)
     {
+        add_include_dir(at(dir), is_public, system);
+        return *this;
+    }
+
+    // an already resolved directory
+    void add_include_dir(const fs::path& dir, bool is_public, bool system)
+    {
         std::string d = display_path(dir);
         if (!d.empty() && d.back() == '/' && d.size() > 1)
         {
@@ -1443,10 +1626,20 @@ class Target
         }
         Flags& f = is_public ? public_flags : flags;
         (system ? f.system_include_dirs : f.include_dirs).push_back(d);
+    }
+
+    Target& include_dir(const FetchedPath& dir, bool is_public = true, bool system = false)
+    {
+        deferred_paths_.push_back({DeferredPath::Kind::IncludeDir, dir, {}, is_public, system});
         return *this;
     }
 
     Target& system_include_dir(const fs::path& dir, bool is_public = true)
+    {
+        return include_dir(dir, is_public, true);
+    }
+
+    Target& system_include_dir(const FetchedPath& dir, bool is_public = true)
     {
         return include_dir(dir, is_public, true);
     }
@@ -1483,12 +1676,36 @@ class Target
         return deps_;
     }
 
+    const std::vector<DeferredPath>& deferred_paths() const
+    {
+        return deferred_paths_;
+    }
+
+    void resolve_deferred_paths()
+    {
+        auto pending = std::move(deferred_paths_);
+        deferred_paths_.clear();
+        for (const auto& dp : pending)
+        {
+            fs::path p = dp.path.resolve();
+            switch (dp.kind)
+            {
+            case DeferredPath::Kind::Source: add_source(p); break;
+            case DeferredPath::Kind::SourcesDir: add_sources(p, dp.flag1); break;
+            case DeferredPath::Kind::IncludeDir: include_dir(p, dp.flag1, dp.flag2); break;
+            case DeferredPath::Kind::Copy: add_copy(p, dp.dest); break;
+            }
+        }
+    }
+
   private:
     std::string name_;
     Kind kind_;
     std::vector<fs::path> sources_;
     std::vector<std::shared_ptr<Target>> deps_;
     std::vector<Command> commands_;
+    std::vector<DeferredPath> deferred_paths_;
+    std::vector<std::string> objects_;
 };
 
 // Files below `dir` with one of the extensions (".vert", ".frag"), sorted.
@@ -1520,6 +1737,7 @@ struct CacheEntry
     int64_t stamp = 0; // file_time_type ticks when the job started
     double seconds = 0;
     std::string display;
+    std::string source; // compile jobs: the source file (its object goes when it is deleted)
     std::vector<std::string> deps;
     std::string diagnostics; // compiler output of the last successful run (warnings)
 };
@@ -1589,13 +1807,19 @@ class Cache
     {
         std::ifstream in(path);
         std::string line;
-        if (!std::getline(in, line) || line != header)
+        if (!std::getline(in, line))
+        {
+            return;
+        }
+        strip_cr(line);
+        if (line != header)
         {
             return;
         }
         CacheEntry* current = nullptr;
         while (std::getline(in, line))
         {
+            strip_cr(line);
             if (line.starts_with("E\t"))
             {
                 std::istringstream ss(line.substr(2));
@@ -1607,17 +1831,30 @@ class Cache
                     current = nullptr;
                     continue;
                 }
+                CacheEntry parsed;
+                try
+                {
+                    parsed.hash = std::stoull(hash, nullptr, 16);
+                    parsed.stamp = std::stoll(stamp);
+                    parsed.seconds = std::stod(seconds);
+                }
+                catch (...)
+                {
+                    current = nullptr;
+                    continue;
+                }
+                parsed.display = std::move(display);
                 CacheEntry& e = entries[output];
-                e = {};
-                e.hash = std::stoull(hash, nullptr, 16);
-                e.stamp = std::stoll(stamp);
-                e.seconds = std::stod(seconds);
-                e.display = display;
+                e = std::move(parsed);
                 current = &e;
             }
             else if (line.starts_with("D\t") && current)
             {
                 current->deps.push_back(line.substr(2));
+            }
+            else if (line.starts_with("S\t") && current)
+            {
+                current->source = line.substr(2);
             }
             else if (line.starts_with("L\t") || line.starts_with("F\t"))
             {
@@ -1657,6 +1894,10 @@ class Cache
                               static_cast<unsigned long long>(e.hash));
                 out << "E\t" << hash << "\t" << e.stamp << "\t" << e.seconds << "\t"
                     << output << "\t" << e.display << "\n";
+                if (!e.source.empty())
+                {
+                    out << "S\t" << e.source << "\n";
+                }
                 for (const auto& d : e.deps)
                 {
                     out << "D\t" << d << "\n";
@@ -1712,6 +1953,7 @@ struct Job
 
     bool dirty = false;
     bool has_history = false;
+    bool foreign = false; // compiled by a Language's compiler (no C++ color flags)
     double estimate = 1.0;  // seconds, or relative weight if nothing was ever timed
     uint64_t source_bytes = 0;
     double priority = 0.0; // estimate + longest chain of dependents (critical path)
@@ -2151,6 +2393,7 @@ class Lockfile
         std::string line;
         while (std::getline(in, line))
         {
+            strip_cr(line);
             if (line.empty() || line[0] == '#') continue;
             std::istringstream ss(line);
             std::string name;
@@ -2165,13 +2408,18 @@ class Lockfile
 
     void save() const
     {
-        std::ofstream out(path_, std::ios::trunc);
-        out << "# nobcpp.lock: the exact commits of fetched dependencies, commit this file.\n"
-               "# './nobcpp update' moves tags and branches to their current commit.\n";
-        for (const auto& [name, e] : entries)
+        fs::path tmp = path_.string() + ".tmp";
         {
-            out << name << "\t" << e.url << "\t" << e.ref << "\t" << e.commit << "\n";
+            std::ofstream out(tmp, std::ios::trunc);
+            out << "# nobcpp.lock: the exact commits of fetched dependencies, commit this file.\n"
+                   "# './nobcpp update' moves tags and branches to their current commit.\n";
+            for (const auto& [name, e] : entries)
+            {
+                out << name << "\t" << e.url << "\t" << e.ref << "\t" << e.commit << "\n";
+            }
         }
+        std::error_code ec;
+        fs::rename(tmp, path_, ec);
     }
 
   private:
@@ -2313,29 +2561,88 @@ inline bool fetch_archive(const std::string& url, const fs::path& dest)
     return published;
 }
 
-// A fetched source tree, see Build::fetch.
-class Fetched
+// A fetched source tree, see Build::fetch. Resolution and download happen lazily when
+// a build actually needs the dependency (or when dir()/version() is converted to a path).
+class Fetched : public std::enable_shared_from_this<Fetched>
 {
   public:
-    Fetched(std::string name, Source source, std::string version, fs::path dir)
-        : name_(std::move(name)), source_(std::move(source)), version_(std::move(version)),
-          dir_(std::move(dir))
+    Fetched(std::string name, Source source, std::function<void(Fetched&)> resolver)
+        : name_(std::move(name)), source_(std::move(source)), resolver_(std::move(resolver))
     {
     }
 
     const std::string& name() const { return name_; }
     const Source& source() const { return source_; }
+    bool resolved() const { return resolved_; }
+
     // commit (or a hash of the archive url)
-    const std::string& version() const { return version_; }
-    const fs::path& dir() const { return dir_; }
-    fs::path operator/(const fs::path& sub) const { return dir_ / sub; }
+    const std::string& version() const
+    {
+        ensure_resolved();
+        return version_;
+    }
+
+    // Lazy path to the fetched directory; Target/Build methods defer fetching until needed.
+    FetchedPath dir() const
+    {
+        return FetchedPath(std::const_pointer_cast<Fetched>(shared_from_this()));
+    }
+
+    FetchedPath operator/(const fs::path& sub) const
+    {
+        return FetchedPath(std::const_pointer_cast<Fetched>(shared_from_this()), sub);
+    }
+
+    const fs::path& resolved_dir() const
+    {
+        ensure_resolved();
+        return dir_;
+    }
+
+    void set_resolved(std::string version, fs::path dir)
+    {
+        version_ = std::move(version);
+        dir_ = std::move(dir);
+        resolved_ = true;
+    }
+
+    void ensure_resolved() const
+    {
+        if (!resolved_ && resolver_)
+        {
+            resolver_(const_cast<Fetched&>(*this));
+        }
+    }
 
   private:
     std::string name_;
     Source source_;
-    std::string version_;
-    fs::path dir_;
+    std::function<void(Fetched&)> resolver_;
+    mutable bool resolved_ = false;
+    mutable std::string version_;
+    mutable fs::path dir_;
 };
+
+inline fs::path FetchedPath::resolve() const
+{
+    const fs::path& base = dep_->resolved_dir();
+    return sub_.empty() ? base : base / sub_;
+}
+
+inline FetchedPath::operator fs::path() const
+{
+    return resolve();
+}
+
+inline std::string FetchedPath::string() const
+{
+    return resolve().string();
+}
+
+inline std::string FetchedPath::generic_string() const
+{
+    return resolve().generic_string();
+}
 
 // How to build a fetched CMake project and what to use from it, see Build::cmake.
 struct CMakeOptions
@@ -2440,6 +2747,7 @@ struct ImportedFlags
         std::string line;
         while (std::getline(in, line))
         {
+            strip_cr(line);
             if (line.size() < 2) continue;
             std::string v = line.substr(2);
             switch (line[0])
@@ -2577,6 +2885,17 @@ struct Options
     bool offline = false;
     ColorMode color = ColorMode::Auto;
     std::string cxx;
+
+    // --name[=value] options nobcpp doesn't know: the build script's own (Build::option),
+    // an error if none claims them
+    struct Custom
+    {
+        std::string name;                 // without "--"
+        std::optional<std::string> value; // --name=value
+        int next_positional = -1;         // index in positionals of the argument after it
+        bool claimed = false;
+    };
+    std::vector<Custom> custom;
 };
 
 class Build
@@ -2585,6 +2904,9 @@ class Build
     // Flags for every target. Profiles are applied on top.
     Flags flags;
     std::string build_dir = "build";
+    // also put the default compiler into the build directory name (build/debug-c++);
+    // a compiler chosen with --cxx always is
+    bool compiler_in_build_dir = false;
     std::string default_profile = "debug";
 
     Build(int argc, char** argv)
@@ -2598,17 +2920,6 @@ class Build
         }
         parse_options(argc, argv);
         console().configure(options_.color);
-        // 'update [names...]' moves tags and branches; it has to be known before the
-        // fetch() calls in the build script, they resolve the commits
-        auto update = std::find(options_.positionals.begin(), options_.positionals.end(), "update");
-        updating_ = update != options_.positionals.end();
-        if (updating_)
-        {
-            for (auto it = std::next(update); it != options_.positionals.end() && !is_command(*it); ++it)
-            {
-                update_names_.push_back(*it); // profile names are sorted out in resolve()
-            }
-        }
 
         profile("debug", {.opt = Opt::O0, .debug_info = true});
         profile("release", {.opt = Opt::O3, .debug_info = false, .defines = {"NDEBUG"}});
@@ -2641,14 +2952,35 @@ class Build
         return add_target(name, Kind::Executable, src_dir);
     }
 
+    std::shared_ptr<Target> executable(const std::string& name, const FetchedPath& src_dir)
+    {
+        auto target = add_target(name, Kind::Executable, {});
+        target->add_sources(src_dir);
+        return target;
+    }
+
     std::shared_ptr<Target> static_lib(const std::string& name, const fs::path& src_dir = {})
     {
         return add_target(name, Kind::StaticLib, src_dir);
     }
 
+    std::shared_ptr<Target> static_lib(const std::string& name, const FetchedPath& src_dir)
+    {
+        auto target = add_target(name, Kind::StaticLib, {});
+        target->add_sources(src_dir);
+        return target;
+    }
+
     std::shared_ptr<Target> shared_lib(const std::string& name, const fs::path& src_dir = {})
     {
         return add_target(name, Kind::SharedLib, src_dir);
+    }
+
+    std::shared_ptr<Target> shared_lib(const std::string& name, const FetchedPath& src_dir)
+    {
+        auto target = add_target(name, Kind::SharedLib, {});
+        target->add_sources(src_dir);
+        return target;
     }
 
     // A header only library, e.g. third party code: linking it only adds its include
@@ -2661,6 +2993,14 @@ class Build
         {
             target->include_dir(include_dir, true, system);
         }
+        return target;
+    }
+
+    std::shared_ptr<Target> header_lib(const std::string& name, const FetchedPath& include_dir,
+                                       bool system = false)
+    {
+        auto target = add_target(name, Kind::HeaderOnly, {});
+        target->include_dir(include_dir, true, system);
         return target;
     }
 
@@ -2678,6 +3018,87 @@ class Build
     // Imports a library installed on the system via pkg-config (gcc/clang only).
     std::shared_ptr<Target> pkg_config(const std::string& package, bool static_libs = false);
 
+    // An option of the build script: --name=value or --name value. Returns the value
+    // from the command line or `default_value`. Shown by 'help'.
+    std::string option(const std::string& name, const std::string& default_value, const std::string& help)
+    {
+        check_option_name(name);
+        option_help_.push_back({name, default_value, help, false});
+        std::string value = default_value;
+        for (auto& opt : options_.custom)
+        {
+            if (opt.name != name) continue;
+            opt.claimed = true;
+            if (opt.value)
+            {
+                value = *opt.value;
+            }
+            else if (opt.next_positional >= 0 &&
+                     opt.next_positional < static_cast<int>(options_.positionals.size()))
+            {
+                value = options_.positionals[opt.next_positional];
+                options_.positionals[opt.next_positional].clear(); // not a command or profile
+            }
+            else
+            {
+                usage_error("missing value for --" + name);
+            }
+        }
+        return value;
+    }
+
+    // A switch of the build script: --name or --name=true / --no-name or --name=false.
+    bool flag(const std::string& name, bool default_value, const std::string& help)
+    {
+        check_option_name(name);
+        option_help_.push_back({name, "", help, true});
+        bool value = default_value;
+        for (auto& opt : options_.custom)
+        {
+            bool negated = opt.name == "no-" + name;
+            if (opt.name != name && !negated) continue;
+            opt.claimed = true;
+            if (opt.value)
+            {
+                std::string v = str_lower(*opt.value);
+                if (v != "true" && v != "false" && v != "1" && v != "0" && v != "on" && v != "off")
+                    usage_error("--" + opt.name + " expects true or false, not '" + *opt.value + "'");
+                value = v == "true" || v == "1" || v == "on";
+            }
+            else
+            {
+                value = true;
+            }
+            if (negated) value = !value;
+        }
+        return value;
+    }
+
+    // Whether the compiler accepts `source` with `flags` (and links it, unless `link` is
+    // false), like CMake's check_cxx_source_compiles: e.g. does OpenMP work with this
+    // clang. The language standard of b.flags applies. Results are cached in
+    // build/probes (keyed by compiler, flags and source), asking again costs nothing.
+    bool try_compile(const std::string& source, const std::vector<std::string>& extra_flags = {}, bool link = true);
+
+    // Targets of a project in another directory, see Scope.
+    class Scope scope(const fs::path& root);
+
+    // Another compiler for source files with other extensions (CUDA, HIP, ...), see
+    // Language. Register it before adding sources, add_sources() then picks them up.
+    void add_language(const Language& language)
+    {
+        if (language.extensions.empty() || language.compiler.empty())
+        {
+            console().error("add_language(): needs .extensions and .compiler");
+            std::exit(1);
+        }
+        for (const auto& ext : language.extensions)
+        {
+            source_extensions().insert(ext);
+        }
+        languages_.push_back(language);
+    }
+
     // A target that only runs commands (see Target::add_command), e.g. shaders.
     std::shared_ptr<Target> custom(const std::string& name)
     {
@@ -2689,7 +3110,7 @@ class Build
     // Where executables and libraries of the selected profiles end up, e.g. build/debug.
     fs::path output_dir() const
     {
-        return fs::path(build_dir) / join(requested_profiles(), "-");
+        return fs::path(build_dir) / profile_dir_name(requested_profiles());
     }
 
     // The compiler selected via --cxx, $CXX or the platform default. Exits if it
@@ -2715,8 +3136,17 @@ class Build
     struct Action
     {
         std::string command;
-        std::string target{};               // for run
-        std::vector<std::string> filters{}; // for warnings
+        std::string target{};               // for run, cleancache
+        std::vector<std::string> targets{}; // for build, rebuild
+        std::vector<std::string> filters{}; // for warnings, update
+    };
+
+    struct PkgConfigDep
+    {
+        std::shared_ptr<Target> target;
+        std::string package;
+        bool static_libs = false;
+        bool resolved = false;
     };
 
     struct CMakeDep
@@ -2738,6 +3168,7 @@ class Build
             Done,
             Failed
         } state = State::Waiting;
+        bool prepared = false;
         bool built = false; // false: everything was there from an earlier run
         std::string phase;
         SteadyClock::time_point phase_start;
@@ -2747,18 +3178,21 @@ class Build
 
     std::string program_;
     Options options_;
+    std::vector<std::shared_ptr<Fetched>> fetched_deps_;
+    std::vector<std::shared_ptr<PkgConfigDep>> pkg_config_deps_;
     std::vector<std::shared_ptr<CMakeDep>> cmake_deps_;
-    bool deps_prepared_ = false;
-    bool updating_ = false; // 'update': re-resolve tags and branches
-    std::vector<std::string> update_names_; // 'update a b': only these (and profiles)
     std::set<std::string> fetched_names_;
     std::set<fs::path> used_cache_dirs_;
     std::unique_ptr<Lockfile> lockfile_;
 
     std::string dependency_build_type() const;
-    bool build_cmake_dep(CMakeDep& d, std::mutex& m);
+    void resolve_fetched(Fetched& f, bool force_update);
+    void try_resolve_cached(Fetched& f);
+    bool resolve_pkg_config(PkgConfigDep& dep);
+    std::set<const Target*> reachable_targets(const std::vector<std::shared_ptr<Target>>& roots) const;
+    bool build_cmake_dep(CMakeDep& d, std::mutex& m, int jobs);
     void apply_import(CMakeDep& d, const ImportedFlags& imported);
-    bool prepare_dependencies();
+    bool prepare_dependencies(const std::vector<std::shared_ptr<Target>>& roots = {});
     std::map<std::string, Profile> profiles_;
     std::vector<std::string> profile_order_;
     std::vector<std::shared_ptr<Target>> targets_;
@@ -2783,8 +3217,8 @@ class Build
     static const std::vector<std::pair<std::string, std::string>>& command_help()
     {
         static const std::vector<std::pair<std::string, std::string>> cmds = {
-            {"build", "build all targets (default)"},
-            {"rebuild", "clean the active profile, then build"},
+            {"build", "build all targets (default), or named ones: build [targets...]"},
+            {"rebuild", "clean and build (all targets, or named ones): rebuild [targets...]"},
             {"run", "build, then run an executable: run [target] [-- args...]"},
             {"clean", "remove the active profile's build directory"},
             {"cleanall", "remove the whole build directory, including the timing history"},
@@ -2811,9 +3245,11 @@ class Build
     std::shared_ptr<Target> add_target(const std::string& name, Kind kind,
                                        const fs::path& src_dir)
     {
+        // a library and an executable may share a name (libastra.a and astra), names
+        // only have to be unique per kind of target
         for (const auto& t : targets_)
         {
-            if (t->name() == name)
+            if (t->name() == name && t->kind() == kind)
             {
                 console().error("duplicate target name '" + name + "'");
                 std::exit(1);
@@ -2904,7 +3340,7 @@ class Build
             {
                 options_.color = ColorMode::Never;
             }
-            else if (arg.starts_with("--color"))
+            else if (arg == "--color" || arg.starts_with("--color="))
             {
                 std::string v = value(i, arg, "--color");
                 if (v == "always") options_.color = ColorMode::Always;
@@ -2912,26 +3348,51 @@ class Build
                 else if (v == "auto") options_.color = ColorMode::Auto;
                 else usage_error("--color must be auto, always or never");
             }
-            else if (arg.starts_with("--jobs") || arg.starts_with("-j"))
+            else if (arg == "--jobs" || arg.starts_with("--jobs=") || arg == "-j" ||
+                     (arg.size() > 2 && arg.starts_with("-j") &&
+                      (arg[2] == '=' || std::isdigit(static_cast<unsigned char>(arg[2])))))
             {
                 std::string v = value(i, arg, arg.starts_with("-j") ? "-j" : "--jobs");
                 try
                 {
-                    options_.jobs = std::stoi(v);
+                    size_t pos = 0;
+                    options_.jobs = std::stoi(v, &pos);
+                    if (pos != v.size())
+                    {
+                        usage_error("invalid job count '" + v + "'");
+                    }
                 }
                 catch (...)
                 {
                     usage_error("invalid job count '" + v + "'");
                 }
             }
-            else if (arg.starts_with("--profile") || arg.starts_with("-p"))
+            else if (arg == "--profile" || arg.starts_with("--profile=") || arg == "-p" ||
+                     arg.starts_with("-p="))
             {
                 std::string v = value(i, arg, arg.starts_with("-p") ? "-p" : "--profile");
                 append(options_.profiles, split(v, ','));
             }
-            else if (arg.starts_with("--cxx") || arg.starts_with("--cc"))
+            else if (arg == "--cxx" || arg.starts_with("--cxx=") || arg == "--cc" ||
+                     arg.starts_with("--cc="))
             {
                 options_.cxx = value(i, arg, arg.starts_with("--cxx") ? "--cxx" : "--cc");
+            }
+            else if (arg.size() > 2 && arg.starts_with("--"))
+            {
+                // maybe an option of the build script, checked once it registered them
+                Options::Custom opt;
+                size_t eq = arg.find('=');
+                opt.name = arg.substr(2, eq == std::string::npos ? std::string::npos : eq - 2);
+                if (eq != std::string::npos)
+                {
+                    opt.value = arg.substr(eq + 1);
+                }
+                else if (i + 1 < argc && argv[i + 1][0] != '-')
+                {
+                    opt.next_positional = static_cast<int>(options_.positionals.size());
+                }
+                options_.custom.push_back(opt);
             }
             else if (arg.size() > 1 && arg[0] == '-')
             {
@@ -2941,6 +3402,91 @@ class Build
             {
                 options_.positionals.push_back(arg);
             }
+        }
+    }
+
+    std::vector<Language> languages_;
+
+    // build/release, or build/release-clang++ for a compiler chosen with --cxx (or
+    // always with compiler_in_build_dir): comparing compilers never mixes their outputs
+    std::string profile_dir_name(const std::vector<std::string>& profiles) const
+    {
+        std::string name = join(profiles, "-");
+        std::string cxx = options_.cxx;
+        if (cxx.empty() && compiler_in_build_dir)
+        {
+            cxx = default_compiler();
+        }
+        if (!cxx.empty())
+        {
+            std::string compiler = fs::path(split(cxx, ' ').back()).filename().string();
+            for (char& ch : compiler)
+            {
+                if (!std::isalnum(static_cast<unsigned char>(ch)) && ch != '+' && ch != '-' && ch != '.')
+                    ch = '_';
+            }
+            name += "-" + compiler;
+        }
+        return name;
+    }
+
+    const Language* language_for(const fs::path& src) const
+    {
+        const std::string ext = src.extension().string();
+        for (const auto& lang : languages_)
+        {
+            if (std::find(lang.extensions.begin(), lang.extensions.end(), ext) != lang.extensions.end())
+                return &lang;
+        }
+        return nullptr;
+    }
+
+    // gcc style command line for a Language's compiler
+    std::vector<std::string> language_compile_command(const Language& lang, const Flags& f, const std::string& src,
+                                                      const std::string& obj, const std::string& depfile, bool pic) const
+    {
+        std::vector<std::string> cmd = lang.compiler;
+        if (lang.inherit_flags)
+        {
+            if (f.std) cmd.push_back("-std=c++" + std::to_string(*f.std));
+            if (f.opt)
+            {
+                const char* o[] = {"-O0", "-O1", "-O1", "-O2", "-O3", "-Os"}; // no -Og everywhere
+                cmd.push_back(o[static_cast<int>(*f.opt)]);
+            }
+            if (f.debug_info.value_or(false)) cmd.push_back("-g");
+            for (const auto& d : f.defines) cmd.push_back("-D" + d);
+            for (const auto& i : f.include_dirs) cmd.push_back("-I" + i);
+            for (const auto& i : f.system_include_dirs) append(cmd, {"-isystem", i});
+        }
+        if (pic && !target_windows)
+        {
+            bool nvcc = fs::path(lang.compiler.back()).stem().string() == "nvcc";
+            cmd.push_back(nvcc ? "-Xcompiler=-fPIC" : "-fPIC");
+        }
+        append(cmd, lang.flags);
+        cmd = dedupe_flags(cmd);
+        append(cmd, {"-MD", "-MF", depfile, "-c", src, "-o", obj});
+        return cmd;
+    }
+
+    struct OptionHelp
+    {
+        std::string name;
+        std::string value; // default, "" for flags
+        std::string help;
+        bool is_flag;
+    };
+    std::vector<OptionHelp> option_help_;
+
+    void check_option_name(const std::string& name)
+    {
+        static const std::set<std::string> builtin = {"help", "verbose", "fail-fast", "offline", "no-color",
+                                                      "color", "jobs", "profile", "cxx", "cc"};
+        if (builtin.contains(name))
+        {
+            console().error("option '--" + name + "' is reserved by nobcpp");
+            std::exit(1);
         }
     }
 
@@ -2967,6 +3513,18 @@ class Build
         s += "      --offline      never download, use fetched dependencies from the cache\n";
         s += "      --cxx CMD      compiler to use (default: $CXX or " + default_compiler() + ")\n";
         s += "      --color WHEN   auto, always or never (also: --no-color, $NO_COLOR)\n";
+        if (!option_help_.empty())
+        {
+            s += c.bold("\nbuild script options:\n");
+            for (const auto& o : option_help_)
+            {
+                std::string left = o.is_flag ? "--" + o.name + ", --no-" + o.name : "--" + o.name + " VALUE";
+                char buf[512];
+                std::snprintf(buf, sizeof(buf), "  %-22s %s%s\n", left.c_str(), o.help.c_str(),
+                              o.is_flag || o.value.empty() ? "" : (" (default: " + o.value + ")").c_str());
+                s += buf;
+            }
+        }
         s += c.bold("\nexamples:\n");
         s += "  " + program_ + "                    debug build\n";
         s += "  " + program_ + " release run -- x   release build, run with argument x\n";
@@ -2977,12 +3535,25 @@ class Build
 
     bool resolve(std::vector<Action>& actions)
     {
+        // first: a typo in an option makes its value look like an unknown command
+        for (const auto& opt : options_.custom)
+        {
+            if (!opt.claimed)
+            {
+                usage_error("unknown option '--" + opt.name + "'" +
+                            (option_help_.empty() ? "" : " (the build script's options are listed by help)"));
+            }
+        }
         for (size_t i = 0; i < options_.positionals.size(); ++i)
         {
             const std::string& p = options_.positionals[i];
+            if (p.empty())
+            {
+                continue; // the value of a build script option
+            }
             if (is_command(p))
             {
-                actions.push_back({p, ""});
+                actions.push_back({p});
             }
             else if (profiles_.contains(p))
             {
@@ -2992,6 +3563,12 @@ class Build
                      actions.back().target.empty() && find_target(p))
             {
                 actions.back().target = p;
+            }
+            else if (!actions.empty() &&
+                     (actions.back().command == "build" || actions.back().command == "rebuild") &&
+                     find_target(p))
+            {
+                actions.back().targets.push_back(p);
             }
             else if (!actions.empty() && actions.back().command == "warnings")
             {
@@ -3005,12 +3582,17 @@ class Build
                                 join(std::vector<std::string>(fetched_names_.begin(), fetched_names_.end()), ", ") +
                                 ")");
                 }
+                actions.back().filters.push_back(p);
             }
             else if (!actions.empty() && actions.back().command == "cleancache" &&
                      actions.back().target.empty() && !p.empty() &&
                      std::all_of(p.begin(), p.end(), [](char ch) { return std::isdigit(static_cast<unsigned char>(ch)); }))
             {
                 actions.back().target = p;
+            }
+            else if (find_target(p))
+            {
+                actions.push_back({"build", "", {p}, {}});
             }
             else
             {
@@ -3046,17 +3628,35 @@ class Build
         {
             profile_flags_.merge(profiles_.at(p));
         }
-        out_dir_ = fs::path(build_dir) / join(active_profiles_, "-");
+        out_dir_ = fs::path(build_dir) / profile_dir_name(active_profiles_);
         return true;
     }
 
+    // An executable wins if a library has the same name.
     std::shared_ptr<Target> find_target(const std::string& name) const
     {
+        std::shared_ptr<Target> found;
         for (const auto& t : targets_)
         {
-            if (t->name() == name) return t;
+            if (t->name() != name) continue;
+            if (t->kind() == Kind::Executable) return t;
+            if (!found) found = t;
         }
-        return nullptr;
+        return found;
+    }
+
+    // obj/<name>, or obj/<name>.<kind> if another kind of target has the same name
+    std::string object_dir_name(const Target& t) const
+    {
+        for (const auto& other : targets_)
+        {
+            if (other.get() != &t && other->name() == t.name())
+            {
+                const char* kinds[] = {"exe", "lib", "shared", "header"};
+                return t.name() + "." + kinds[static_cast<int>(t.kind())];
+            }
+        }
+        return t.name();
     }
 
     fs::path cache_path() const
@@ -3086,8 +3686,8 @@ class Build
     {
         for (int d : job.deps)
         {
-            // commands only order jobs: their outputs are not inputs of a link, and
-            // generated headers are caught by the header dependencies like any other
+            // commands only order jobs: their outputs are not inputs of a link, unless a
+            // dirty command overwrites one of this job's inputs or tracked headers (below)
             if (jobs_[d].dirty && jobs_[d].type != JobType::Command) return true;
         }
         auto it = cache_.entries.find(job.output);
@@ -3102,7 +3702,28 @@ class Build
             return true;
         }
         const CacheEntry& entry = it->second;
+        auto same_path = [](const std::string& a, const std::string& b) {
+            if (a == b) return true;
+            if (fs::path(a).is_absolute() == fs::path(b).is_absolute()) return false;
+            std::error_code ec1, ec2;
+            return fs::absolute(a, ec1).lexically_normal() ==
+                   fs::absolute(b, ec2).lexically_normal();
+        };
+        auto overwritten_by_command = [&](const std::string& path) {
+            for (int d : job.deps)
+            {
+                const Job& dep = jobs_[d];
+                if (!dep.dirty || dep.type != JobType::Command) continue;
+                if (same_path(dep.output, path)) return true;
+                for (const auto& eo : dep.extra_outputs)
+                {
+                    if (same_path(eo, path)) return true;
+                }
+            }
+            return false;
+        };
         auto newer = [&](const std::string& input) {
+            if (overwritten_by_command(input)) return true;
             auto t = cached_mtime(input);
             // a missing input (deleted header) forces a recompile instead of crashing
             return !t || t->time_since_epoch().count() > entry.stamp;
@@ -3141,8 +3762,9 @@ class Build
     void collect_link_deps(const Target& t, std::vector<const Target*>& order,
                            std::set<const Target*>& seen)
     {
-        for (const auto& dep : t.deps())
+        for (auto it = t.deps().rbegin(); it != t.deps().rend(); ++it)
         {
+            const auto& dep = *it;
             if (seen.insert(dep.get()).second)
             {
                 // a shared library already contains its static dependencies
@@ -3152,6 +3774,36 @@ class Build
                 }
                 order.push_back(dep.get());
             }
+        }
+    }
+
+    void check_cycles() const
+    {
+        std::unordered_map<const Target*, int> state; // 0 = unseen, 1 = visiting, 2 = done
+        std::vector<const Target*> stack;
+        std::function<void(const Target&)> dfs = [&](const Target& t) {
+            state[&t] = 1;
+            stack.push_back(&t);
+            for (const auto& dep : t.deps())
+            {
+                int s = state[dep.get()];
+                if (s == 1)
+                {
+                    auto it = std::find(stack.begin(), stack.end(), dep.get());
+                    std::vector<std::string> cycle;
+                    for (; it != stack.end(); ++it) cycle.push_back((*it)->name());
+                    cycle.push_back(dep->name());
+                    console().error("cyclic target dependency: " + join(cycle, " → "));
+                    std::exit(1);
+                }
+                if (s == 0) dfs(*dep);
+            }
+            stack.pop_back();
+            state[&t] = 2;
+        };
+        for (const auto& t : targets_)
+        {
+            if (state[t.get()] == 0) dfs(*t);
         }
     }
 
@@ -3179,6 +3831,35 @@ class Build
         f.merge(t.public_flags);
         f.merge(t.flags);
 
+        // Linker libraries must appear dependents before dependencies (GNU ld resolves
+        // static archives left to right).
+        f.link_flags.clear();
+        f.libs.clear();
+        auto append_link = [&](const Flags& src) {
+            append(f.link_flags, src.link_flags);
+            append(f.libs, src.libs);
+        };
+        append_link(t.flags);
+        append_link(t.public_flags);
+        for (const Target* dep : link_deps)
+        {
+            append_link(dep->public_flags);
+        }
+        append_link(profile_flags_);
+        append_link(flags);
+
+        std::vector<int> dep_command_jobs;
+        std::vector<int> deps;
+        std::vector<std::string> inputs;
+        for (const Target* dep : link_deps)
+        {
+            if (int id = plan_target(*dep); id >= 0)
+            {
+                deps.push_back(id);
+            }
+            append(dep_command_jobs, command_jobs_[dep]);
+        }
+
         std::vector<int> command_jobs;
         for (const auto& cmd : t.commands())
         {
@@ -3193,6 +3874,7 @@ class Build
             job.inputs = cmd.inputs;
             job.output = cmd.outputs[0];
             job.extra_outputs.assign(cmd.outputs.begin() + 1, cmd.outputs.end());
+            job.deps = dep_command_jobs;
             job.display = cmd.inputs.empty() ? job.output : source_display_path(cmd.inputs[0]);
             if (job_by_output_.contains(job.output))
             {
@@ -3214,16 +3896,9 @@ class Build
             return -1;
         }
 
-        std::vector<int> deps = command_jobs;
-        std::vector<std::string> inputs;
-        for (const Target* dep : link_deps)
-        {
-            if (int id = plan_target(*dep); id >= 0)
-            {
-                deps.push_back(id);
-            }
-            append(deps, command_jobs_[dep]);
-        }
+        std::vector<int> compile_deps = dep_command_jobs;
+        append(compile_deps, command_jobs);
+        append(deps, compile_deps);
 
         bool pic = pic_targets_.contains(&t);
         for (const auto& src : t.sources())
@@ -3244,16 +3919,24 @@ class Build
                 if (!mangled.empty()) mangled += "/";
                 mangled += s == ".." ? "__" : s;
             }
-            fs::path obj = out_dir_ / "obj" / t.name() / (mangled + tc.obj_ext());
+            fs::path obj = out_dir_ / "obj" / object_dir_name(t) / (mangled + tc.obj_ext());
             Job job;
             job.type = JobType::Compile;
             job.display = source_display_path(src);
             job.source = src.generic_string();
             job.output = obj.generic_string();
             job.depfile = job.output + ".d";
-            job.args = tc.compile_command(f, job.source, job.output, job.depfile, pic);
+            if (const Language* lang = language_for(src))
+            {
+                job.args = language_compile_command(*lang, f, job.source, job.output, job.depfile, pic);
+                job.foreign = true;
+            }
+            else
+            {
+                job.args = tc.compile_command(f, job.source, job.output, job.depfile, pic);
+            }
             job.inputs = {job.source};
-            job.deps = command_jobs; // generated headers
+            job.deps = compile_deps; // own and linked targets' generated headers
             if (job_by_output_.contains(job.output))
             {
                 console().error("source '" + job.display + "' added twice to target '" +
@@ -3264,7 +3947,16 @@ class Build
             deps.push_back(id);
             inputs.push_back(jobs_[id].output);
         }
-        if (t.sources().empty())
+        // objects that become part of this target (made by commands, prebuilt, ...)
+        auto add_objects = [&](const Target& owner) {
+            for (const auto& o : owner.objects())
+            {
+                inputs.push_back(o);
+                if (auto it = job_by_output_.find(o); it != job_by_output_.end()) deps.push_back(it->second);
+            }
+        };
+        add_objects(t);
+        if (t.sources().empty() && t.deferred_paths().empty() && t.objects().empty())
         {
             console().warning("target '" + t.name() + "' has no sources");
         }
@@ -3282,8 +3974,9 @@ class Build
             bool needs_rpath = false;
             for (const Target* dep : link_deps)
             {
-                if (dep->kind() == Kind::HeaderOnly) // nothing to link (commands, imports)
+                if (dep->kind() == Kind::HeaderOnly) // nothing to link but its objects
                 {
+                    add_objects(*dep);
                     continue;
                 }
                 std::string out = output_path(*dep).generic_string();
@@ -3295,6 +3988,20 @@ class Build
             }
             job.type = JobType::Link;
             job.args = tc.link_command(f, t.kind(), inputs, job.output, needs_rpath);
+            // files among the link flags (imported libraries, objects) are inputs too:
+            // when one changes, the link reruns
+            for (const auto& flag : f.link_flags)
+            {
+                if (flag.empty() || flag[0] == '-') continue;
+                if (tc.msvc_like() && flag[0] == '/' && flag.find('/', 1) == std::string::npos)
+                    continue; // an msvc option like /DEBUG, not a path
+                if (std::find(inputs.begin(), inputs.end(), flag) != inputs.end()) continue;
+                if (auto it = job_by_output_.find(flag); it != job_by_output_.end())
+                    deps.push_back(it->second);
+                else if (!cached_mtime(flag))
+                    continue;
+                inputs.push_back(flag);
+            }
         }
         job.inputs = inputs;
         job.deps = deps;
@@ -3303,7 +4010,7 @@ class Build
         return id;
     }
 
-    void plan()
+    void plan(const std::vector<std::shared_ptr<Target>>& roots = {})
     {
         jobs_.clear();
         job_by_output_.clear();
@@ -3326,7 +4033,9 @@ class Build
         {
             if (t->kind() == Kind::SharedLib) mark_pic(*t);
         }
-        for (const auto& t : targets_)
+        check_cycles();
+        const auto& plan_roots = roots.empty() ? targets_ : roots;
+        for (const auto& t : plan_roots)
         {
             plan_target(*t);
         }
@@ -3403,7 +4112,7 @@ class Build
     {
         std::vector<std::string> args = job.args;
         // only the compiler driver understands them, `ar`/`lib` would choke on them
-        if (console().color() && (job.type == JobType::Compile || job.type == JobType::Link))
+        if (console().color() && !job.foreign && (job.type == JobType::Compile || job.type == JobType::Link))
         {
             append(args, toolchain_->color_flags());
         }
@@ -3836,24 +4545,31 @@ class Build
         return target_windows ? str_lower(std::move(s)) : s;
     }
 
-    void update_cache()
+    void update_cache(bool full_build = true)
     {
-        // forget outputs that are no longer part of the build (renamed sources, ...)
-        // and delete their objects, only ever inside this profile's obj/ directory
-        const std::string obj_dir = (out_dir_ / "obj").generic_string() + "/";
-        for (auto it = cache_.entries.begin(); it != cache_.entries.end();)
+        // Objects of deleted source files are removed (and forgotten), only ever inside this
+        // profile's obj/ directory. Outputs that are merely not part of this build stay:
+        // a target that is defined conditionally (--gpu none, no Python) must find its
+        // objects and timings again when it comes back. Partial builds don't plan every
+        // target, only full builds clean up.
+        if (full_build)
         {
-            if (job_by_output_.contains(it->first))
+            const std::string obj_dir = (out_dir_ / "obj").generic_string() + "/";
+            for (auto it = cache_.entries.begin(); it != cache_.entries.end();)
             {
-                ++it;
-                continue;
+                const std::string& source = it->second.source;
+                if (job_by_output_.contains(it->first) || source.empty() || fs::exists(source))
+                {
+                    ++it;
+                    continue;
+                }
+                if (it->first.starts_with(obj_dir))
+                {
+                    std::error_code ec;
+                    fs::remove(it->first, ec);
+                }
+                it = cache_.entries.erase(it);
             }
-            if (it->first.starts_with(obj_dir))
-            {
-                std::error_code ec;
-                fs::remove(it->first, ec);
-            }
-            it = cache_.entries.erase(it);
         }
         for (const auto& j : jobs_)
         {
@@ -3867,6 +4583,7 @@ class Build
                 e.diagnostics = has_text(j.diagnostics) ? j.diagnostics : "";
                 if (j.type == JobType::Compile)
                 {
+                    e.source = j.source;
                     e.deps.clear();
                     for (const auto& d : j.discovered_deps)
                     {
@@ -4109,10 +4826,31 @@ class Build
 
     // ---------------------------------------------------------------- commands
 
-    bool cmd_build()
+    std::vector<std::shared_ptr<Target>> lookup_targets(const std::vector<std::string>& names) const
     {
-        plan();
-        write_compdb();
+        std::vector<std::shared_ptr<Target>> roots;
+        for (const auto& name : names)
+        {
+            if (auto t = find_target(name))
+            {
+                roots.push_back(std::move(t));
+            }
+        }
+        return roots;
+    }
+
+    bool cmd_build(const std::vector<std::shared_ptr<Target>>& roots = {})
+    {
+        if (!prepare_dependencies(roots))
+        {
+            return false;
+        }
+        const bool full_build = roots.empty();
+        plan(roots);
+        if (full_build || !fs::exists("compile_commands.json"))
+        {
+            write_compdb();
+        }
         if (options_.verbose)
         {
             console().println(console().dim("compiler: " + join(toolchain().cxx, " ") + " (" +
@@ -4133,29 +4871,68 @@ class Build
         if (ok && record.jobs_run > 0)
         {
             cache_.last_build = record;
-            if (record.jobs_run == record.jobs_total)
+            if (full_build && record.jobs_run == record.jobs_total)
             {
                 cache_.last_full_build = record;
             }
         }
-        update_cache();
+        update_cache(full_build);
         report_diagnostics();
         report_summary(ok, wall);
         report_hidden_warnings();
         return ok;
     }
 
-    // The commits were already resolved by the fetch() calls. A full update also drops
-    // lockfile entries of dependencies the build script doesn't fetch anymore (only
-    // then: a dependency fetched conditionally, e.g. only if Python is installed, must
-    // keep its pin during normal builds on other machines).
-    void cmd_update()
+    bool cmd_rebuild(const std::vector<std::shared_ptr<Target>>& roots = {})
+    {
+        if (roots.empty())
+        {
+            return cmd_clean(false) && cmd_build({});
+        }
+        if (!prepare_dependencies(roots))
+        {
+            return false;
+        }
+        plan(roots);
+        std::error_code ec;
+        for (const auto& j : jobs_)
+        {
+            fs::remove(j.output, ec);
+            for (const auto& eo : j.extra_outputs) fs::remove(eo, ec);
+            if (auto it = cache_.entries.find(j.output); it != cache_.entries.end())
+            {
+                it->second.hash = 0;
+                it->second.diagnostics.clear();
+            }
+        }
+        cache_.save(cache_path());
+        return cmd_build(roots);
+    }
+
+    // Moves tags and branches of fetched dependencies to their latest commit. A full
+    // update also drops lockfile entries of dependencies the build script doesn't fetch
+    // anymore (only then: a dependency fetched conditionally, e.g. only if Python is
+    // installed, must keep its pin during normal builds on other machines).
+    void cmd_update(const std::vector<std::string>& names)
     {
         auto& c = console();
-        std::vector<std::string> names;
-        for (const auto& n : update_names_)
+        std::set<const Fetched*> updated;
+        for (const auto& f : fetched_deps_)
         {
-            if (fetched_names_.contains(n)) names.push_back(n);
+            bool match = names.empty() ||
+                         std::find(names.begin(), names.end(), f->name()) != names.end();
+            if (!match) continue;
+            resolve_fetched(*f, true);
+            updated.insert(f.get());
+        }
+        for (auto& d : cmake_deps_)
+        {
+            if (updated.contains(d->source.get()))
+            {
+                d->prepared = false;
+                d->state = CMakeDep::State::Waiting;
+                d->built = false;
+            }
         }
         if (names.empty() && fs::exists("nobcpp.lock"))
         {
@@ -4205,6 +4982,10 @@ class Build
     // by all projects; sources of this one are always kept.
     void cmd_cleancache(int days)
     {
+        for (const auto& f : fetched_deps_)
+        {
+            try_resolve_cached(*f);
+        }
         auto& c = console();
         fs::path root = source_cache_dir();
         std::error_code ec;
@@ -4297,7 +5078,7 @@ class Build
             console().error("'" + name + "' is not an executable target");
             return 2;
         }
-        if (!cmd_build())
+        if (!cmd_build({target}))
         {
             return 1;
         }
@@ -4349,6 +5130,22 @@ class Build
 
     void cmd_stats()
     {
+        for (const auto& f : fetched_deps_)
+        {
+            try_resolve_cached(*f);
+        }
+        for (const auto& t : targets_)
+        {
+            bool all_ready = !t->deferred_paths().empty() &&
+                             std::all_of(t->deferred_paths().begin(), t->deferred_paths().end(),
+                                         [](const Target::DeferredPath& dp) {
+                                             return dp.path.fetched()->resolved();
+                                         });
+            if (all_ready)
+            {
+                t->resolve_deferred_paths();
+            }
+        }
         auto& c = console();
         plan(); // the dependency graph, with the recorded durations as estimates
         std::vector<const Job*> recorded;
@@ -4458,7 +5255,9 @@ class Build
                           r->cpu / std::max(r->wall, 1e-9));
             s += row("last full build", r->wall, buf);
         }
-        if (const auto& r = cache_.last_build; r && r->jobs_run != r->jobs_total)
+        if (const auto& r = cache_.last_build;
+            r && (!cache_.last_full_build || r->jobs_run != r->jobs_total ||
+                  r->jobs_total != static_cast<int>(jobs_.size())))
         {
             s += row("last build", r->wall,
                      "wall clock, " + std::to_string(r->jobs_run) + " of " +
@@ -4534,10 +5333,18 @@ class Build
     {
         auto& c = console();
         std::string s;
+        std::set<const Target*> active;
+        std::set<const Target*> printed;
         std::function<void(const Target&, int)> print = [&](const Target& t, int depth) {
             const char* kinds[] = {"executable", "static lib", "shared lib",
                                    t.origin.empty() ? "header only" : "imported"};
             std::string indent(depth * 2, ' ');
+            if (!active.insert(&t).second)
+            {
+                s += indent + c.red(t.name() + " (cycle)") + "\n";
+                return;
+            }
+            printed.insert(&t);
             std::string out = t.kind() == Kind::HeaderOnly
                                   ? join(t.public_flags.system_include_dirs, ", ")
                                   : display_path(output_path(t));
@@ -4555,32 +5362,176 @@ class Build
             {
                 s += indent + "  " + display_path(src) + "\n";
             }
+            for (const auto& dp : t.deferred_paths())
+            {
+                if (dp.kind == Target::DeferredPath::Kind::Source ||
+                    dp.kind == Target::DeferredPath::Kind::SourcesDir)
+                {
+                    std::string sub = dp.path.subpath().empty() ? "" : "/" + display_path(dp.path.subpath());
+                    s += indent + "  " + c.dim(dp.path.fetched()->name() + sub) + "\n";
+                }
+            }
             for (const auto& dep : t.deps())
             {
                 print(*dep, depth + 1);
             }
+            active.erase(&t);
         };
         std::set<const Target*> used;
         for (const auto& t : targets_)
             for (const auto& d : t->deps()) used.insert(d.get());
         for (const auto& t : targets_)
             if (!used.contains(t.get())) print(*t, 0);
+        for (const auto& t : targets_)
+            if (!printed.contains(t.get())) print(*t, 0);
         c.print(s);
     }
 };
+
+inline bool Build::try_compile(const std::string& source, const std::vector<std::string>& extra_flags, bool link)
+{
+    const Toolchain& tc = toolchain();
+    std::vector<std::string> key = tc.cxx;
+    append(key, {tc.version, link ? "link" : "compile", flags.std ? std::to_string(*flags.std) : "", source});
+    append(key, extra_flags);
+    char id[32];
+    std::snprintf(id, sizeof(id), "%016llx", static_cast<unsigned long long>(hash_args(key)));
+    fs::path dir = fs::path(build_dir) / "probes";
+    fs::path result_file = dir / (std::string(id) + ".result");
+    if (auto cached = read_file(result_file); cached && !cached->empty())
+    {
+        return (*cached)[0] == '1';
+    }
+
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    fs::path src = dir / (std::string(id) + ".cpp");
+    fs::path out = dir / (std::string(id) + (link ? (target_windows ? ".exe" : ".bin") : tc.obj_ext()));
+    std::ofstream(src, std::ios::trunc) << source;
+
+    std::vector<std::string> cmd = tc.cxx;
+    if (tc.msvc_like())
+    {
+        append(cmd, {"/nologo", "/EHsc"});
+        if (flags.std) cmd.push_back(*flags.std > 20 ? "/std:c++latest" : "/std:c++" + std::to_string(*flags.std));
+        append(cmd, extra_flags);
+        append(cmd, link ? std::vector<std::string>{src.string(), "/Fe" + out.string(), "/Fo" + (dir / id).string() + ".obj"}
+                         : std::vector<std::string>{"/c", src.string(), "/Fo" + out.string()});
+    }
+    else
+    {
+        if (flags.std) cmd.push_back("-std=c++" + std::to_string(*flags.std));
+        append(cmd, extra_flags);
+        if (!link) cmd.push_back("-c");
+        append(cmd, {src.string(), "-o", out.string()});
+    }
+    ProcessResult r = run_capture(cmd);
+    bool ok = r.started && r.exit_code == 0;
+    std::ofstream(dir / (std::string(id) + ".log"), std::ios::trunc) << "$ " << join(cmd, " ") << "\n" << r.output;
+    std::ofstream(result_file, std::ios::trunc) << (ok ? "1" : "0") << "\n";
+    fs::remove(out, ec);
+    if (options_.verbose)
+    {
+        console().println(console().dim("probe " + std::string(id) + ": " + (ok ? "works" : "fails") +
+                                         " (" + display_path(dir / (std::string(id) + ".log")) + ")"));
+    }
+    return ok;
+}
+
+// Targets of a project that lives in another directory, e.g. a library used by several
+// projects together with its own build logic. Relative paths given to its targets
+// (sources, include directories, objects, copies) are relative to `root()`; command
+// arguments are passed unchanged, use path() for them. The other project offers a
+// function in a header, for example astra_build.hpp:
+//
+//     inline std::shared_ptr<nob::Target> add_astra(nob::Scope s)
+//     {
+//         auto lib = s.static_lib("astra", "src");
+//         if (s.build().flag("openmp", true, "use OpenMP")) lib->flags.compile_flags.push_back("-fopenmp");
+//         return lib;
+//     }
+//
+// and calls add_astra(b.scope(".")) in its own nobcpp.cpp, while another project calls
+// add_astra(b.scope("../ASTra")) (and lists "../ASTra/astra_build.hpp" in the deps of
+// rebuild_self). Target names are shared by all scopes.
+class Scope
+{
+  public:
+    Scope(Build& build, fs::path root) : build_(build), root_(std::move(root).lexically_normal())
+    {
+    }
+
+    Build& build() const
+    {
+        return build_;
+    }
+
+    const fs::path& root() const
+    {
+        return root_;
+    }
+
+    // A path inside the project, for command arguments, inputs and outputs.
+    fs::path path(const fs::path& p) const
+    {
+        return p.is_absolute() ? p : (root_ / p).lexically_normal();
+    }
+
+    std::shared_ptr<Target> executable(const std::string& name, const fs::path& src_dir = {}) const
+    {
+        return adopt(build_.executable(name), src_dir);
+    }
+
+    std::shared_ptr<Target> static_lib(const std::string& name, const fs::path& src_dir = {}) const
+    {
+        return adopt(build_.static_lib(name), src_dir);
+    }
+
+    std::shared_ptr<Target> shared_lib(const std::string& name, const fs::path& src_dir = {}) const
+    {
+        return adopt(build_.shared_lib(name), src_dir);
+    }
+
+    std::shared_ptr<Target> header_lib(const std::string& name, const fs::path& include_dir = {},
+                                       bool system = false) const
+    {
+        auto t = adopt(build_.header_lib(name), {});
+        if (!include_dir.empty())
+        {
+            t->include_dir(include_dir, true, system);
+        }
+        return t;
+    }
+
+    std::shared_ptr<Target> custom(const std::string& name) const
+    {
+        return adopt(build_.custom(name), {});
+    }
+
+  private:
+    std::shared_ptr<Target> adopt(std::shared_ptr<Target> t, const fs::path& src_dir) const
+    {
+        t->base = root_;
+        if (!src_dir.empty())
+        {
+            t->add_sources(src_dir);
+        }
+        return t;
+    }
+
+    Build& build_;
+    fs::path root_;
+};
+
+inline Scope Build::scope(const fs::path& root)
+{
+    return Scope(*this, root);
+}
 
 inline int Build::run()
 {
     std::vector<Action> actions;
     resolve(actions);
-    bool needs_dependencies = std::any_of(actions.begin(), actions.end(), [](const Action& a) {
-        return a.command == "build" || a.command == "rebuild" || a.command == "run" ||
-               a.command == "compdb";
-    });
-    if (needs_dependencies && !prepare_dependencies())
-    {
-        return 1;
-    }
     for (const auto& action : actions)
     {
         const std::string& cmd = action.command;
@@ -4591,11 +5542,11 @@ inline int Build::run()
         }
         else if (cmd == "build")
         {
-            ok = cmd_build();
+            ok = cmd_build(lookup_targets(action.targets));
         }
         else if (cmd == "rebuild")
         {
-            ok = cmd_clean(false) && cmd_build();
+            ok = cmd_rebuild(lookup_targets(action.targets));
         }
         else if (cmd == "clean")
         {
@@ -4607,6 +5558,10 @@ inline int Build::run()
         }
         else if (cmd == "compdb")
         {
+            if (!prepare_dependencies({}))
+            {
+                return 1;
+            }
             plan();
             write_compdb();
             console().println(console().green("✓ ") + "wrote compile_commands.json");
@@ -4625,7 +5580,7 @@ inline int Build::run()
         }
         else if (cmd == "update")
         {
-            cmd_update();
+            cmd_update(action.filters);
         }
         else if (cmd == "cleancache")
         {
@@ -4645,12 +5600,26 @@ inline int Build::run()
 
 inline std::shared_ptr<Fetched> Build::fetch(const std::string& name, const Source& source)
 {
-    auto& c = console();
     if (source.git.empty() == source.url.empty())
     {
-        c.error("fetch(\"" + name + "\"): give either .git or .url");
+        console().error("fetch(\"" + name + "\"): give either .git or .url");
         std::exit(1);
     }
+    auto dep = std::make_shared<Fetched>(name, source, [this](Fetched& f) { resolve_fetched(f, false); });
+    fetched_deps_.push_back(dep);
+    fetched_names_.insert(name);
+    return dep;
+}
+
+inline void Build::resolve_fetched(Fetched& f, bool force_update)
+{
+    if (f.resolved() && !force_update)
+    {
+        return;
+    }
+    auto& c = console();
+    const std::string& name = f.name();
+    const Source& source = f.source();
     set_env("GIT_TERMINAL_PROMPT", "0"); // fail instead of hanging on a password prompt
     std::string version;
     std::string label;
@@ -4675,10 +5644,7 @@ inline std::shared_ptr<Fetched> Build::fetch(const std::string& name, const Sour
             auto it = lockfile_->entries.find(name);
             bool locked = it != lockfile_->entries.end() && it->second.url == source.git &&
                           it->second.ref == ref;
-            bool update_this = updating_ && (update_names_.empty() ||
-                                             std::find(update_names_.begin(), update_names_.end(), name) !=
-                                                 update_names_.end());
-            if (locked && !update_this)
+            if (locked && !force_update)
             {
                 commit = it->second.commit;
             }
@@ -4733,10 +5699,54 @@ inline std::shared_ptr<Fetched> Build::fetch(const std::string& name, const Sour
                         display_path(dir)));
     }
     // remember the use, 'cleancache' only deletes sources no project used for a while
-    fetched_names_.insert(name);
     used_cache_dirs_.insert(dir);
     std::ofstream(dir.string() + ".used", std::ios::trunc) << fs::current_path().generic_string() << "\n";
-    return std::make_shared<Fetched>(name, source, version, dir);
+    f.set_resolved(std::move(version), std::move(dir));
+}
+
+// Resolves a fetched dependency from the lockfile and local cache only, without network.
+inline void Build::try_resolve_cached(Fetched& f)
+{
+    if (f.resolved())
+    {
+        used_cache_dirs_.insert(f.resolved_dir());
+        return;
+    }
+    const std::string& name = f.name();
+    const Source& source = f.source();
+    std::string version;
+    if (!source.url.empty())
+    {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "%016llx",
+                      static_cast<unsigned long long>(hash_args({source.url})));
+        version = buf;
+    }
+    else if (!source.commit.empty())
+    {
+        version = source.commit;
+    }
+    else
+    {
+        if (!lockfile_)
+        {
+            lockfile_ = std::make_unique<Lockfile>("nobcpp.lock");
+        }
+        std::string ref = source.ref.empty() ? "HEAD" : source.ref;
+        auto it = lockfile_->entries.find(name);
+        if (it == lockfile_->entries.end() || it->second.url != source.git || it->second.ref != ref)
+        {
+            return;
+        }
+        version = it->second.commit;
+    }
+    fs::path dir = source_cache_dir() /
+                   (name + "-" + version.substr(0, 12) + (source.submodules ? "-sm" : ""));
+    used_cache_dirs_.insert(dir);
+    if (fs::exists(dir))
+    {
+        f.set_resolved(std::move(version), std::move(dir));
+    }
 }
 
 inline std::shared_ptr<Target> Build::cmake(std::shared_ptr<Fetched> source,
@@ -4756,8 +5766,10 @@ inline std::shared_ptr<Target> Build::cmake(std::shared_ptr<Fetched> source,
     }
     auto target = add_target(source->name(), Kind::HeaderOnly, {});
     const Source& s = source->source();
-    target->origin = "cmake, " + (s.ref.empty() ? "" : s.ref + " ") +
-                     (s.url.empty() ? source->version().substr(0, 12) : s.url);
+    std::string label = !s.ref.empty()    ? s.ref
+                        : !s.commit.empty() ? s.commit.substr(0, 12)
+                                            : s.url;
+    target->origin = "cmake" + (label.empty() ? "" : ", " + label);
     auto dep = std::make_shared<CMakeDep>();
     dep->target = target;
     dep->source = std::move(source);
@@ -4768,32 +5780,51 @@ inline std::shared_ptr<Target> Build::cmake(std::shared_ptr<Fetched> source,
 
 inline std::shared_ptr<Target> Build::pkg_config(const std::string& package, bool static_libs)
 {
+    auto target = add_target(package, Kind::HeaderOnly, {});
+    target->origin = "pkg-config";
+    auto dep = std::make_shared<PkgConfigDep>();
+    dep->target = target;
+    dep->package = package;
+    dep->static_libs = static_libs;
+    pkg_config_deps_.push_back(std::move(dep));
+    return target;
+}
+
+inline bool Build::resolve_pkg_config(PkgConfigDep& dep)
+{
+    if (dep.resolved)
+    {
+        return true;
+    }
     if (toolchain().msvc_like())
     {
-        console().error("pkg_config(\"" + package +
+        console().error("pkg_config(\"" + dep.package +
                         "\") needs a gcc or clang style compiler, use cmake() with msvc");
-        std::exit(1);
+        return false;
     }
     const char* env = std::getenv("PKG_CONFIG");
     std::string exe = env && *env ? env : "pkg-config";
-    std::vector<std::string> cmd = {exe, "--cflags", "--libs"};
-    if (static_libs)
+    // --cflags and --libs separately: what a flag is for depends on where it came from
+    auto query = [&](const char* what) -> std::optional<std::vector<std::string>> {
+        std::vector<std::string> cmd = {exe, what};
+        if (dep.static_libs) cmd.push_back("--static");
+        cmd.push_back(dep.package);
+        ProcessResult r = run_or_explain(cmd, "pkg-config " + dep.package);
+        if (r.exit_code != 0) return std::nullopt;
+        return split_args(r.output);
+    };
+    auto cflags = query("--cflags");
+    auto libs = cflags ? query("--libs") : std::nullopt;
+    if (!cflags || !libs)
     {
-        cmd.push_back("--static");
+        return false;
     }
-    cmd.push_back(package);
-    ProcessResult r = run_or_explain(cmd, "pkg-config " + package);
-    if (r.exit_code != 0)
-    {
-        std::exit(1);
-    }
-    std::string version = run_capture({exe, "--modversion", package}).output;
+    std::string version = run_capture({exe, "--modversion", dep.package}).output;
     version = version.substr(0, version.find_first_of("\r\n"));
 
-    auto target = add_target(package, Kind::HeaderOnly, {});
-    target->origin = "pkg-config" + (version.empty() ? "" : ", " + version);
-    Flags& f = target->public_flags;
-    std::vector<std::string> args = split_args(r.output);
+    dep.target->origin = "pkg-config" + (version.empty() ? "" : ", " + version);
+    Flags& f = dep.target->public_flags;
+    const std::vector<std::string>& args = *cflags;
     for (size_t i = 0; i < args.size(); ++i)
     {
         const std::string& a = args[i];
@@ -4808,22 +5839,52 @@ inline std::shared_ptr<Target> Build::pkg_config(const std::string& package, boo
             f.system_include_dirs.push_back(value(8));
         else if (a.starts_with("-D"))
             f.defines.push_back(value(2));
-        else if (a == "-pthread")
-        {
-            f.compile_flags.push_back(a);
-            f.link_flags.push_back(a);
-        }
-        else if ((a == "-L" || a == "-l") && i + 1 < args.size())
-            f.link_flags.push_back(a + args[++i]);
-        else if (a == "-framework" && i + 1 < args.size())
-            append(f.link_flags, {a, args[++i]});
-        else if (a.starts_with("-L") || a.starts_with("-l") || a.starts_with("-Wl,") ||
-                 a.starts_with("-framework") || a[0] != '-')
-            f.link_flags.push_back(a);
         else
-            f.compile_flags.push_back(a);
+            f.compile_flags.push_back(a); // -fopenmp, -pthread: the link gets them too
     }
-    return target;
+    const std::vector<std::string>& lib_args = *libs;
+    for (size_t i = 0; i < lib_args.size(); ++i)
+    {
+        const std::string& a = lib_args[i];
+        if ((a == "-L" || a == "-l") && i + 1 < lib_args.size())
+        {
+            f.link_flags.push_back(a + lib_args[++i]); // "-l m" -> "-lm"
+        }
+        else if (a == "-framework" && i + 1 < lib_args.size())
+        {
+            append(f.link_flags, {a, lib_args[i + 1]});
+            ++i;
+        }
+        else
+        {
+            f.link_flags.push_back(a); // -l, -L, -Wl, files and link only flags
+        }
+    }
+    dep.resolved = true;
+    return true;
+}
+
+inline std::set<const Target*> Build::reachable_targets(
+    const std::vector<std::shared_ptr<Target>>& roots) const
+{
+    std::set<const Target*> reached;
+    if (roots.empty())
+    {
+        for (const auto& t : targets_) reached.insert(t.get());
+        return reached;
+    }
+    std::unordered_map<const Target*, const CMakeDep*> cmake_by_target;
+    for (const auto& d : cmake_deps_) cmake_by_target[d->target.get()] = d.get();
+    std::function<void(const Target&)> visit = [&](const Target& t) {
+        if (!reached.insert(&t).second) return;
+        for (const auto& dep : t.deps()) visit(*dep);
+        if (auto it = cmake_by_target.find(&t); it != cmake_by_target.end())
+        {
+            for (const auto& dep : it->second->options.depends) visit(*dep);
+        }
+    };
+    for (const auto& r : roots) visit(*r);
+    return reached;
 }
 
 inline std::string Build::dependency_build_type() const
@@ -4840,7 +5901,7 @@ inline std::string Build::dependency_build_type() const
 
 // Configures, builds and installs a CMake dependency (unless an earlier run did), then
 // asks CMake which flags its targets need. Runs on its own thread.
-inline bool Build::build_cmake_dep(CMakeDep& d, std::mutex& m)
+inline bool Build::build_cmake_dep(CMakeDep& d, std::mutex& m, int jobs)
 {
     if (auto imported = ImportedFlags::load(d.import_file))
     {
@@ -4881,10 +5942,10 @@ inline bool Build::build_cmake_dep(CMakeDep& d, std::mutex& m)
     fs::path installed = d.dir / "installed";
     if (!fs::exists(installed))
     {
-        std::string jobs = std::to_string(std::max(1u, std::thread::hardware_concurrency()));
+        std::string jobs_str = std::to_string(std::max(1, jobs));
         if (!step("configure", d.configure) ||
             !step("build", {"cmake", "--build", d.build_dir.string(), "--config", d.build_type,
-                            "--parallel", jobs}) ||
+                            "--parallel", jobs_str}) ||
             !step("install", {"cmake", "--install", d.build_dir.string(), "--config", d.build_type}))
         {
             return false;
@@ -4956,14 +6017,48 @@ inline void Build::apply_import(CMakeDep& d, const ImportedFlags& imported)
     append(f.link_flags, imported.link);
 }
 
-// Builds all cmake() dependencies, independent ones in parallel.
-inline bool Build::prepare_dependencies()
+// Resolves needed fetched sources, pkg-config packages, and cmake() dependencies
+// (independent CMake builds run in parallel).
+inline bool Build::prepare_dependencies(const std::vector<std::shared_ptr<Target>>& roots)
 {
-    if (deps_prepared_ || cmake_deps_.empty())
+    std::set<const Target*> needed = reachable_targets(roots);
+
+    // 1. Resolve fetched sources referenced by needed targets (deferred paths and cmake deps).
+    for (const auto& t : targets_)
+    {
+        if (!needed.contains(t.get())) continue;
+        for (const auto& dp : t->deferred_paths())
+        {
+            resolve_fetched(*dp.path.fetched(), false);
+        }
+        t->resolve_deferred_paths();
+    }
+    std::vector<CMakeDep*> active_cmake;
+    for (auto& d : cmake_deps_)
+    {
+        if (!needed.contains(d->target.get()) || d->prepared) continue;
+        resolve_fetched(*d->source, false);
+        const Source& s = d->source->source();
+        d->target->origin = "cmake, " + (s.ref.empty() ? "" : s.ref + " ") +
+                            (s.url.empty() ? d->source->version().substr(0, 12) : s.url);
+        active_cmake.push_back(d.get());
+    }
+
+    // 2. Resolve needed pkg-config packages.
+    for (auto& dep : pkg_config_deps_)
+    {
+        if (!needed.contains(dep->target.get()) || dep->resolved) continue;
+        if (!resolve_pkg_config(*dep))
+        {
+            return false;
+        }
+    }
+
+    if (active_cmake.empty())
     {
         return true;
     }
-    deps_prepared_ = true;
+
     auto& c = console();
     const Toolchain& tc = toolchain();
 
@@ -4994,17 +6089,18 @@ inline bool Build::prepare_dependencies()
         return std::string(buf).substr(0, 10);
     };
     fs::path root = fs::absolute(fs::path(build_dir) / "_deps");
-    for (auto& d : cmake_deps_)
+    for (CMakeDep* d : active_cmake)
     {
         const CMakeOptions& o = d->options;
         d->build_type = o.build_type.empty() ? dependency_build_type() : o.build_type;
         d->common = common;
+        d->depends.clear();
         std::vector<std::string> prefix;
         for (const auto& dep_target : o.depends)
         {
             auto it = std::find_if(cmake_deps_.begin(), cmake_deps_.end(),
                                    [&](const auto& x) { return x->target == dep_target; });
-            if (it == cmake_deps_.end() || it->get() == d.get() || (*it)->install_dir.empty())
+            if (it == cmake_deps_.end() || it->get() == d || (*it)->install_dir.empty())
             {
                 c.error("cmake(" + d->target->name() + "): .depends must name cmake() targets "
                         "declared before it");
@@ -5035,7 +6131,7 @@ inline bool Build::prepare_dependencies()
         d->probe_dir = d->dir / ("probe-" + probe_id);
         d->import_file = d->dir / ("import-" + probe_id + ".txt");
 
-        d->configure = {"cmake", "-S", (d->source->dir() / o.source_subdir).string(),
+        d->configure = {"cmake", "-S", (d->source->resolved_dir() / o.source_subdir).string(),
                         "-B", d->build_dir.string(),
                         "-DCMAKE_BUILD_TYPE=" + d->build_type,
                         "-DCMAKE_INSTALL_PREFIX=" + d->install_dir.string(),
@@ -5048,6 +6144,15 @@ inline bool Build::prepare_dependencies()
             d->configure.push_back("-D" + opt); // after the defaults, so they can be overridden
         }
     }
+
+    int total_jobs = options_.jobs > 0 ? options_.jobs
+                                       : static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
+    int to_build = 0;
+    for (CMakeDep* d : active_cmake)
+    {
+        if (!fs::exists(d->import_file)) ++to_build;
+    }
+    int per_dep_jobs = std::max(1, total_jobs / std::max(1, to_build));
 
     std::mutex m;
     std::condition_variable cv;
@@ -5070,23 +6175,24 @@ inline bool Build::prepare_dependencies()
             d.state = CMakeDep::State::Running;
         }
         auto start = SteadyClock::now();
-        bool ok = build_cmake_dep(d, m);
+        bool ok = build_cmake_dep(d, m, per_dep_jobs);
         std::lock_guard<std::mutex> lock(m);
         d.seconds = seconds_since(start);
         d.state = ok ? CMakeDep::State::Done : CMakeDep::State::Failed;
+        d.prepared = ok;
         cv.notify_all();
     };
 
     auto start = SteadyClock::now();
     std::vector<std::thread> threads;
-    for (auto& d : cmake_deps_)
+    for (CMakeDep* d : active_cmake)
     {
         threads.emplace_back(run, std::ref(*d));
     }
     {
         std::unique_lock<std::mutex> lock(m);
         auto finished = [&] {
-            return std::all_of(cmake_deps_.begin(), cmake_deps_.end(), [](const auto& d) {
+            return std::all_of(active_cmake.begin(), active_cmake.end(), [](const CMakeDep* d) {
                 return d->state == CMakeDep::State::Done || d->state == CMakeDep::State::Failed;
             });
         };
@@ -5095,7 +6201,7 @@ inline bool Build::prepare_dependencies()
             if (c.tty())
             {
                 std::vector<std::string> parts;
-                for (const auto& d : cmake_deps_)
+                for (const CMakeDep* d : active_cmake)
                 {
                     if (d->state == CMakeDep::State::Running && d->built)
                     {
@@ -5119,7 +6225,7 @@ inline bool Build::prepare_dependencies()
     c.clear_status();
 
     bool ok = true;
-    for (const auto& d : cmake_deps_)
+    for (const CMakeDep* d : active_cmake)
     {
         if (d->state == CMakeDep::State::Failed)
         {

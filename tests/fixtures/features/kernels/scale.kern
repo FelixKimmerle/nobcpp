@@ -1,0 +1,6 @@
+#include "kern.hpp"
+
+int scale_kern(int x)
+{
+    return x * KERN_FACTOR;
+}
