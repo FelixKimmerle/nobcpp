@@ -8,14 +8,14 @@ inline int& failures()
     return count;
 }
 
-#define CHECK(expr)                                                                \
-    do                                                                             \
-    {                                                                              \
-        if (!(expr))                                                               \
-        {                                                                          \
-            std::printf("%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #expr);   \
-            ++failures();                                                          \
-        }                                                                          \
+#define CHECK(expr)                                                                                                    \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        if (!(expr))                                                                                                   \
+        {                                                                                                              \
+            std::printf("%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #expr);                                       \
+            ++failures();                                                                                              \
+        }                                                                                                              \
     } while (0)
 
 void test_factorial();

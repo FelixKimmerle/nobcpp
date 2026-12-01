@@ -17,10 +17,9 @@ int main(int argc, char** argv)
     b.flags.std = 20;
     b.flags.warnings = nob::Warnings::Extra;
 
-    auto sdl = b.cmake(b.fetch("SDL3", {.git = "https://github.com/libsdl-org/SDL",
-                                        .ref = "release-3.4.18"}),
-                       {.targets = {"SDL3::SDL3-static"},
-                        .options = {"SDL_SHARED=OFF", "SDL_STATIC=ON", "SDL_TEST_LIBRARY=OFF"}});
+    auto sdl = b.cmake(
+        b.fetch("SDL3", {.git = "https://github.com/libsdl-org/SDL", .ref = "release-3.4.18"}),
+        {.targets = {"SDL3::SDL3-static"}, .options = {"SDL_SHARED=OFF", "SDL_STATIC=ON", "SDL_TEST_LIBRARY=OFF"}});
 
     auto imgui_src = b.fetch("imgui", {.git = "https://github.com/ocornut/imgui", .ref = "docking"});
     auto imgui = b.static_lib("imgui");
