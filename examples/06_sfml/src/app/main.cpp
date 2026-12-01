@@ -7,8 +7,8 @@ int main(int argc, char** argv)
     if (argc > 1 && std::strcmp(argv[1], "--headless") == 0)
     {
         sf::Image image({64, 64}, sf::Color::Red);
-        std::printf("SFML %d.%d.%d, image %ux%u\n", SFML_VERSION_MAJOR, SFML_VERSION_MINOR,
-                    SFML_VERSION_PATCH, image.getSize().x, image.getSize().y);
+        std::printf("SFML %d.%d.%d, image %ux%u\n", SFML_VERSION_MAJOR, SFML_VERSION_MINOR, SFML_VERSION_PATCH,
+                    image.getSize().x, image.getSize().y);
         return 0;
     }
 
@@ -29,8 +29,14 @@ int main(int argc, char** argv)
         }
         sf::Vector2f pos = circle.getPosition() + velocity;
         sf::Vector2f size = sf::Vector2f(window.getSize());
-        if (pos.x < 0 || pos.x + 80 > size.x) velocity.x = -velocity.x;
-        if (pos.y < 0 || pos.y + 80 > size.y) velocity.y = -velocity.y;
+        if (pos.x < 0 || pos.x + 80 > size.x)
+        {
+            velocity.x = -velocity.x;
+        }
+        if (pos.y < 0 || pos.y + 80 > size.y)
+        {
+            velocity.y = -velocity.y;
+        }
         circle.setPosition(pos);
 
         window.clear(sf::Color(30, 30, 36));

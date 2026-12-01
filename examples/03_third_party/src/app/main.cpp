@@ -1,5 +1,5 @@
-#include <noisy_math.hpp>
 #include <cstdio>
+#include <noisy_math.hpp>
 
 int main()
 {

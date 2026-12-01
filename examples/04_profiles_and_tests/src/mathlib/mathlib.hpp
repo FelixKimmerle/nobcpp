@@ -7,8 +7,7 @@ namespace mathlib
 std::uint64_t factorial(unsigned n);
 bool is_prime(std::uint64_t n);
 
-template <std::integral T>
-constexpr T gcd(T a, T b)
+template <std::integral T> constexpr T gcd(T a, T b)
 {
     while (b != 0)
     {

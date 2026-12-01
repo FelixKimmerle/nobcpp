@@ -70,14 +70,19 @@ auto imgui = b.static_lib("imgui");
 imgui->add_sources(imgui_src->dir(), false).add_source(*imgui_src / "backends/imgui_impl_sdl3.cpp");
 imgui->link(sdl);
 
+// Another nobcpp project (from git, or a local path like "../mesh_tools"):
+auto mesh = b.nobcpp(b.fetch("mesh_tools", {.git = "https://example.com/mesh_tools", .ref = "v1.2.0"}),
+                     {.targets = {"mesh_io"}});
+
 // or what is installed on the system
 auto zlib = b.pkg_config("zlib");
 ```
 
-- **`fetch`** downloads a git repository (or a `.tar.gz`/`.zip` with `.url`) into a cache shared by all your projects (`~/.cache/nobcpp`, `%LOCALAPPDATA%\nobcpp`, or `$NOBCPP_CACHE`), once per commit.
+- **`fetch`** downloads a git repository (or a `.tar.gz`/`.zip` with `.url`) into `build/_deps/src/` inside the project, once per commit. Sources and build artifacts stay strictly separated (never built in source).
 - **`nobcpp.lock`** pins tags and branches to the commit they had when first used, see below. Commit it.
-- **`cmake`** configures, builds and installs the project into `build/_deps/<name>-<build type>-<hash>/` with your compiler (static, PIC, Debug/Release from the active profile). A tiny probe project then asks CMake, through its file API, what the targets need: include directories (used as system headers), defines and every transitive library. Nothing is rebuilt until the version, options, compiler or build type change.
-- **Versions per project:** every project has its own lockfile and build directory, so one project on SFML 2 and another on SFML 3 never collide.
+- **`cmake`** configures, builds and installs the project out-of-source into `build/_deps/<name>-<build type>-<hash>/` with your compiler (static, PIC, Debug/Release from the active profile). A tiny probe project then asks CMake, through its file API, what the targets need: include directories (used as system headers), defines and every transitive library. Nothing is rebuilt until the version, options, compiler or build type change.
+- **`nobcpp`** builds another nobcpp project (fetched or a local path like `"../mesh_tools"`) out-of-source into `build/_deps/` and imports its targets. Fetched commits are cached; local paths build incrementally and track header edits.
+- **Versions per project:** every project has its own lockfile and `build/_deps/`, so one project on SFML 2 and another on SFML 3 never collide.
 - Needs `git` (and `curl`/`tar` for archives), `cmake` 3.16+ for `cmake()`, and uses `ninja` when it is installed.
 
 ### Versions and updates
@@ -89,7 +94,7 @@ What you write in `nobcpp.cpp` decides how a dependency is pinned:
 | `.commit = "d88f238..."` | exactly this commit | not needed, it can never move |
 | `.ref = "v1.3.1"` | a tag, normally fixed | pinned to its commit |
 | `.ref = "docking"` | a branch, moves with every upstream push | pinned to its commit |
-| neither | the default branch (`HEAD`) | pinned to its commit |
+| neither | the default branch (`HEAD`) | pinned to its commit (with the resolved branch name) |
 
 The first time a tag or branch is used, nobcpp looks up its commit (`git ls-remote`) and writes `name  url  ref  commit` into `nobcpp.lock`. From then on that commit is built, without asking the server, on every machine that has the lockfile, even when the branch moves upstream. Fetched sources are only downloaded once per commit.
 
@@ -100,11 +105,11 @@ How to update:
 | another version | change `.ref` (or `.commit`, `.git`) in `nobcpp.cpp`. The lock entry no longer matches, the new ref is looked up on the next build: `nobcpp.lock: imgui v1.92.0 → 1a2b3c4d5e6f (was d88f238d1d36)` |
 | the newest commit of the same branch / tag | `./nobcpp update imgui` (several names possible) |
 | everything newest | `./nobcpp update`, also removes lock entries of dependencies the build script doesn't fetch anymore |
-| to build without network | `--offline`: only the cache is used, anything missing is an error |
+| to build without network | `--offline`: only already fetched sources in `build/_deps/src` are used, anything missing is an error |
 
 Deleting a line in `nobcpp.lock` has the same effect as `update <name>`; deleting the whole file the same as `update`, except that stale entries are only removed by `update`. A normal build never removes entries: a dependency fetched conditionally (e.g. only when Python is installed) keeps its pin on machines where it is skipped.
 
-The source cache is shared by all projects and only grows. `./nobcpp cleancache` deletes sources no project used for 30 days (`cleancache 7` for a week, `cleancache 0` for everything the current project doesn't use); the current project's sources are always kept. Builds of dependencies live in the project's `build/_deps/` and go with `cleanall`.
+Both fetched sources (`build/_deps/src/`) and dependency builds (`build/_deps/<name>-.../`) live under `build/`: `clean` removes only the active profile (`build/debug/`), while `cleanall` wipes `build/` completely for a clean slate.
 
 
 ## Build script features
@@ -114,18 +119,22 @@ The source cache is shared by all projects and only grows. `./nobcpp cleancache`
 ```cpp
 const std::string gpu = b.option("gpu", "auto", "GPU backend: auto, hip, cuda or none");
 const bool openmp = b.flag("openmp", true, "use OpenMP");
+const bool gui = b.flag("gui", false, "build GUI", /*affects_build_dir=*/true);
 ```
 
-`./nobcpp --gpu hip --no-openmp release` (also `--gpu=hip`, `--openmp=false`). `help` lists them under *build script options*, unknown options are still errors.
+`./nobcpp --gpu hip --no-openmp release` (also `--gpu=hip`, `--openmp=false`). `help` lists them under *build script options*, unknown options are still errors. Setting `affects_build_dir = true` gives non-default values their own build directory (e.g. `build/debug-gui/`).
 
-### Compile probes
+### Compile probes & compiler selection
 
 ```cpp
+b.default_compiler({"g++-15", "g++-14", "c++"}); // ignored when --cxx or $CXX is set
 if (b.try_compile("#include <omp.h>\nint main() { return omp_get_max_threads(); }", {"-fopenmp"}))
     lib->flags.compile_flags.push_back("-fopenmp");
+if (b.has_header("X11/Xcursor/Xcursor.h")) { ... }
+auto zlib = b.has_pkg_config("zlib") ? b.pkg_config("zlib") : b.cmake(...);
 ```
 
-Like CMake's `check_cxx_source_compiles`: compiles (and links, unless the third argument is `false`) with the active compiler and `b.flags.std`. Results are cached in `build/probes/` per compiler, flags and source, so probes cost nothing after the first run. Failed probes leave their compiler output in a `.log` next to it.
+`try_compile` (like CMake's `check_cxx_source_compiles`) and `has_header` compile with the active compiler and `b.flags.std`. Results are cached in `build/probes/` per compiler, flags and source, so probes cost nothing after the first run. Failed probes leave their compiler output in a `.log` next to it. `add_sources(dir, {.recursive = false, .exclude = {"*_demo.cpp"}})` excludes matching files.
 
 ### Other compilers (HIP, CUDA, ...)
 

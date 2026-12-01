@@ -12,8 +12,8 @@ int main(int argc, char** argv)
     b.flags.std = 20;
     const std::string mode = b.option("mode", "plain", "how the app greets");
     bool openmp = b.flag("openmp", false, "use OpenMP if the compiler supports it");
-    if (openmp && !b.try_compile("#include <omp.h>\nint main() { return omp_get_max_threads() > 0 ? 0 : 1; }",
-                                 {"-fopenmp"}))
+    if (openmp &&
+        !b.try_compile("#include <omp.h>\nint main() { return omp_get_max_threads() > 0 ? 0 : 1; }", {"-fopenmp"}))
     {
         openmp = false;
     }

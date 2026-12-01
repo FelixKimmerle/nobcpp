@@ -24,8 +24,7 @@ int main(int argc, char** argv)
 
     // The command line is parsed in the constructor, so the configuration can depend on
     // the selected profiles and compiler.
-    b.flags.defines.push_back(b.profile_active("release") ? "BUILD_KIND=\"release\""
-                                                          : "BUILD_KIND=\"debug\"");
+    b.flags.defines.push_back(b.profile_active("release") ? "BUILD_KIND=\"release\"" : "BUILD_KIND=\"debug\"");
     if (b.toolchain().family == nob::Family::Gcc)
     {
         b.flags.compile_flags.push_back("-fconcepts-diagnostics-depth=2");
