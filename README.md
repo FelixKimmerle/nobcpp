@@ -3,11 +3,12 @@
 > **⚠️ WARNING: Pre-Alpha Software**  
 > nobcpp is in a very early stage of development.  
 > Expect bugs, missing features, and breaking changes.  
+> Large parts of the code, tests, and documentation were written with LLM assistance.  
 > **Do not use in production or for critical projects (yet)!**
 
 **nobcpp** is a C++-only build tool loosely inspired by [nob](https://github.com/tsoding/nob.h), designed to simplify and accelerate the build process for large, modular C++ projects.
 
-- **Self-contained:** Can be bootstrapped with only a C++20 compiler—no external dependencies required.
+- **Self-contained:** Can be bootstrapped with only a C++20 compiler, no external dependencies required.
 - **Self-rebuilding:** Automatically rebuilds itself if the build process definition changes.
 - **Portable:** Linux, Windows (MSVC `cl`, `clang-cl`, MSYS2/MinGW) and gcc/clang compatible compilers. The compiler family is detected by probing it, not by its name. Windows support is implemented but still untested.
 
@@ -195,14 +196,14 @@ Builds every example from scratch in `tests/tmp/` and checks incremental builds,
 
 - **Parallel builds** scheduled by critical path, using the durations of previous builds.
 - **Incremental builds** that also notice changed flags, deleted headers and profile switches.
-- **Automatic header dependency tracking** (`-MMD` / `/showIncludes`).
+- **Automatic header dependency tracking** (`-MD` / `/showIncludes`).
 - **Composable profiles:** `debug`, `release`, `relwithdebinfo`, `asan`, `tsan` built in, each combination gets its own build directory (`build/release-asan/`).
 - **Readable output:** a progress bar with an ETA, and at the end one block of diagnostics per file, sorted by file, with an error/warning summary.
 - **Warnings don't get lost:** files that weren't recompiled only show a count of their stored warnings, `./nobcpp warnings [filter]` replays them.
 - **Quiet third party code:** `b.header_lib("json", "third_party/json", /*system=*/true)` or `target->system_include_dir(dir)` include headers as system headers (`-isystem` / `/external:I`), so their warnings don't drown yours. Changes to them still trigger rebuilds.
-- **Dependencies:** fetch git repositories or archives, build CMake projects and import their targets, use pkg-config, all pinned in `nobcpp.lock`.
-- **Custom steps:** `target->add_command({"glslc", "a.vert", "-o", out}, {"a.vert"}, {out})` reruns when an input changes, `add_copy(from, to)` copies files or directories (e.g. resources next to the executable), `b.custom("shaders")` groups them. `output_name` overrides a file name (Python modules).
-- **Flag precedence:** global flags < profile < flags of linked libraries < the target's own flags, so `imgui->flags.opt = nob::Opt::O3` stays optimized in debug builds.
+- **Dependencies:** fetch git repositories or archives, build CMake or nobcpp projects and import their targets, use pkg-config, all pinned in `nobcpp.lock`.
+- **Custom steps:** `target->add_command({"glslc", "a.vert", "-o", out}, {"a.vert"}, {out})` reruns when an input changes (and waits for any input produced by an earlier job, such as a linked library), `add_copy(from, to)` copies files or directories (e.g. resources next to the executable), `b.custom("shaders")` groups them. `output_name` overrides a file name (Python modules).
+- **Flag precedence:** global flags < profile < flags of linked libraries < the target's own flags, so `imgui->flags.opt = nob::Opt::O3` stays optimized in debug builds and `imgui->flags.sanitize = false` opts a target out of profile sanitizers.
 - **Progress with a remaining time:** elapsed time plus `~12s left (≈20s)`, blue when it comes from recorded job times, yellow when part of it is estimated. Durations are kept across `clean`/`rebuild` (a failed compile keeps the last good time). New files are estimated from their size with a model fitted to the timed ones (`t = a·size^k`, k is usually ~0.2: includes matter more than size). Without any history the forecast appears once the build has timed enough files itself. The summary shows how good the forecast was.
 - **Build stats:** `./nobcpp stats` shows how long every translation unit took.
 - **compile_commands.json** is written on every build.

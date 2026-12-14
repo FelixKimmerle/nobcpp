@@ -606,6 +606,48 @@ int main(int argc, char** argv)
         t.expect(t.nob({"--offline", "run", "app"}), 0, {"everything up to date"}, {"fetching"},
                  "lockfile entry recorded from HEAD matches on offline rebuild");
 
+        // Transitive CMake dependency probing: a CMake package whose *Config.cmake references
+        // a target from d.depends without calling find_dependency() itself
+        {
+            fs::path wrap = tmp / "repos" / "greetwrap";
+            fs::remove_all(wrap, ec);
+            fs::create_directories(wrap);
+            std::ofstream(wrap / "CMakeLists.txt")
+                << "cmake_minimum_required(VERSION 3.16)\n"
+                   "project(greetwrap CXX)\n"
+                   "find_package(greetlib REQUIRED)\n"
+                   "add_library(greetwrap INTERFACE)\n"
+                   "target_link_libraries(greetwrap INTERFACE greetlib::greetlib)\n"
+                   "target_compile_definitions(greetwrap INTERFACE GREETWRAP_OK=1)\n"
+                   "install(TARGETS greetwrap EXPORT greetwrapTargets)\n"
+                   "install(EXPORT greetwrapTargets NAMESPACE greetwrap:: FILE greetwrapConfig.cmake "
+                   "DESTINATION lib/cmake/greetwrap)\n";
+            nob::run_capture({"git", "init", "-q", "-b", "main", wrap.string()});
+            nob::run_capture({"git", "-C", wrap.string(), "-c", "user.name=nobcpp", "-c", "user.email=nobcpp@test",
+                              "-c", "commit.gpgsign=false", "add", "."});
+            nob::run_capture({"git", "-C", wrap.string(), "-c", "user.name=nobcpp", "-c", "user.email=nobcpp@test",
+                              "-c", "commit.gpgsign=false", "commit", "-q", "-m", "v1"});
+            t.replace("nobcpp.cpp",
+                      "    auto greetlib = b.cmake(src, {.targets = {\"greetlib::greetlib\"}, .options = "
+                      "{\"GREETLIB_LOUD=ON\"}});",
+                      "    auto greetlib = b.cmake(src, {.targets = {\"greetlib::greetlib\"}, .options = "
+                      "{\"GREETLIB_LOUD=ON\"}});\n"
+                      "    auto wrap_src = b.fetch(\"greetwrap\", {.git = \"" +
+                          wrap.generic_string() +
+                          "\"});\n"
+                          "    auto greetwrap = b.cmake(wrap_src, {.targets = {\"greetwrap::greetwrap\"}, .depends = "
+                          "{greetlib}});\n"
+                          "    auto hdr = b.header_lib(\"greet_hdr\", src->dir() / \"include\", /*system=*/true);\n"
+                          "    auto empty_hdr = b.header_lib(\"empty_hdr\");");
+            t.replace("nobcpp.cpp", "    app->link(greetlib).link(extra).link(fake);",
+                      "    app->link(greetwrap).link(extra).link(fake).link(hdr).link(empty_hdr);");
+            t.expect(t.nob({"--offline", "tree"}), 0,
+                     {"greet_hdr (header only → greetlib/include)", "empty_hdr (header only)"}, {"header only → )"},
+                     "'tree' shows deferred header_lib include paths and omits empty arrows");
+            t.expect(t.nob({"run", "app"}), 0, {"greetwrap", "ready in", "HELLO FROM GREETLIB v2"}, {},
+                     "CMake probe finds d.depends packages before the main find_package");
+        }
+
         t.replace("nobcpp.cpp", "greetlib::greetlib\"}", "greetlib::nope\"}");
         t.expect(t.nob({}), 1, {"dependency greetlib", "cmake import failed", "full log:"}, {},
                  "a broken dependency is reported with its log");
@@ -732,6 +774,32 @@ int main(int argc, char** argv)
         t.expect(t.nob({}), 0, {"everything up to date"}, {},
                  "switching back from --gui reuses build/debug without recompiling");
 
+        // Per-target sanitizer opt-out: greeter skips -fsanitize= while app keeps it
+        t.replace("nobcpp.cpp", "    if (gui) greeter->define(\"GUI_ON=1\", true);",
+                  "    if (gui) greeter->define(\"GUI_ON=1\", true);\n"
+                  "    greeter->flags.sanitize = false;");
+        {
+            auto r = t.nob({"-p", "debug,asan", "-v", "run"});
+            bool greeter_no_san = true;
+            bool app_has_san = false;
+            std::istringstream ss(r.output);
+            std::string line;
+            while (std::getline(ss, line))
+            {
+                if (line.find("greeter.cpp") != std::string::npos && line.find("-fsanitize=") != std::string::npos)
+                {
+                    greeter_no_san = false;
+                }
+                if (line.find("main.cpp") != std::string::npos && line.find("-fsanitize=") != std::string::npos)
+                {
+                    app_has_san = true;
+                }
+            }
+            t.check(r.exit_code == 0 && r.output.find("Hello, nobcpp!") != std::string::npos && greeter_no_san &&
+                        app_has_san,
+                    "flags.sanitize = false opts a target out of profile sanitizers", r.output);
+        }
+
         // CLI option prefix matching must not silently accept unknown flags
         t.expect(t.nob({"--cxxflags"}), 2, {"unknown option '--cxxflags'"}, {},
                  "--cxxflags is rejected instead of matching --cxx");
@@ -745,6 +813,23 @@ int main(int argc, char** argv)
         t.write("build/debug/.nobcpp_cache",
                 "nobcpp-cache 2\r\nE\tnot_hex\tbad_stamp\tbad_sec\tbuild/debug/app\tapp\r\n");
         t.expect(t.nob({}), 0, {"built 5/5"}, {"std::"}, "corrupted cache recovers cleanly without crashing");
+
+        // Post-processing command taking a built library as input waits for it and reruns when rebuilt
+        if (!nob::target_windows)
+        {
+            t.replace("nobcpp.cpp", "    return b.run();",
+                      "    auto post = b.custom(\"post\");\n"
+                      "    post->link(greeter);\n"
+                      "    post->add_copy(b.output_dir() / \"libgreeter.a\", b.output_dir() / \"staged_greeter.a\");\n"
+                      "    return b.run();");
+            t.expect(t.nob({"rebuild"}), 0, {"debug: built 6/6"}, {},
+                     "command depending on a built library waits for it on a clean parallel rebuild");
+            t.check(fs::exists(t.dir() / "build/debug/staged_greeter.a"),
+                    "post-processing command produces its output from the built library");
+            t.touch("src/greeter/greeter.cpp");
+            t.expect(t.nob({}), 0, {"src/greeter/greeter.cpp", "libgreeter.a", "built 4/6"}, {},
+                     "rebuilding the library reruns the post-processing command");
+        }
 
         // Cross-target codegen command: compiles must wait for linked target's commands
         // on clean builds, and recompile in the same build when the generated header updates

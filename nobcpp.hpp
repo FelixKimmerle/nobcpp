@@ -1084,6 +1084,7 @@ struct Flags
     std::optional<Warnings> warnings{};
     std::optional<bool> werror{};
     std::optional<bool> lto{};
+    std::optional<bool> sanitize{};     // false: ignore `sanitizers` (e.g. skip ASan on third party libs)
     std::vector<std::string> defines{}; // "NDEBUG", "VERSION=3"
     std::vector<std::string> include_dirs{};
     std::vector<std::string> system_include_dirs{}; // warnings in these headers are hidden
@@ -1118,6 +1119,10 @@ struct Flags
         if (other.lto)
         {
             lto = other.lto;
+        }
+        if (other.sanitize)
+        {
+            sanitize = other.sanitize;
         }
         append(defines, other.defines);
         append(include_dirs, other.include_dirs);
@@ -1317,7 +1322,7 @@ struct Toolchain
 
     std::vector<std::string> sanitizers(const Flags& f) const
     {
-        if (f.sanitizers.empty())
+        if (f.sanitizers.empty() || !f.sanitize.value_or(true))
         {
             return {};
         }
@@ -4478,6 +4483,18 @@ class Planner
             job.output = cmd.outputs[0];
             job.extra_outputs.assign(cmd.outputs.begin() + 1, cmd.outputs.end());
             job.deps = dep_command_jobs;
+            // An input that another (already planned) job produces, e.g. a linked library of a
+            // dependency, is waited for: commands can post-process build results.
+            for (const auto& in : cmd.inputs)
+            {
+                if (auto it = graph_.by_output.find(in); it != graph_.by_output.end())
+                {
+                    if (std::find(job.deps.begin(), job.deps.end(), it->second) == job.deps.end())
+                    {
+                        job.deps.push_back(it->second);
+                    }
+                }
+            }
             job.display = cmd.inputs.empty() ? job.output : source_display_path(cmd.inputs[0]);
             if (graph_.by_output.contains(job.output))
             {
@@ -6876,11 +6893,28 @@ inline void Build::cmd_tree(const Session& session)
         {
             out = t.origin;
         }
-        if (t.kind() == Kind::HeaderOnly && !t.public_flags.include_dirs.empty())
+        if (t.kind() == Kind::HeaderOnly)
         {
-            out += (out.empty() ? "" : ", ") + join(t.public_flags.include_dirs, ", ");
+            if (!t.public_flags.include_dirs.empty())
+            {
+                out += (out.empty() ? "" : ", ") + join(t.public_flags.include_dirs, ", ");
+            }
+            std::vector<std::string> deferred_inc;
+            for (const auto& dp : t.deferred_paths())
+            {
+                if (dp.kind == Target::DeferredPath::Kind::IncludeDir && dp.flag1)
+                {
+                    std::string sub = dp.path.subpath().empty() ? "" : "/" + display_path(dp.path.subpath());
+                    deferred_inc.push_back(dp.path.fetched()->name() + sub);
+                }
+            }
+            if (!deferred_inc.empty())
+            {
+                out += (out.empty() ? "" : ", ") + join(deferred_inc, ", ");
+            }
         }
-        s += indent + c.bold(t.name()) + c.dim(" (" + std::string(kinds[(int)t.kind()]) + " → " + out + ")") + "\n";
+        std::string meta = std::string(kinds[(int)t.kind()]) + (out.empty() ? "" : " → " + out);
+        s += indent + c.bold(t.name()) + c.dim(" (" + meta + ")") + "\n";
         for (const auto& src : t.sources())
         {
             s += indent + "  " + display_path(src) + "\n";
@@ -7696,11 +7730,45 @@ inline bool Dependencies::build_cmake_dep(CMakeDep& d, std::mutex& m, int jobs)
     {
         std::ofstream cm(d.probe_dir / "CMakeLists.txt");
         cm << "cmake_minimum_required(VERSION 3.16)\nproject(nobcpp_probe C CXX)\n";
-        for (const auto& v : o.probe_variables)
+        auto emit_probe_vars = [&](const std::vector<std::string>& vars) {
+            for (const auto& v : vars)
+            {
+                size_t eq = v.find('=');
+                cm << "set(" << v.substr(0, eq) << " \"" << (eq == std::string::npos ? "" : v.substr(eq + 1))
+                   << "\")\n";
+            }
+        };
+        std::set<const CMakeDep*> emitted_deps;
+        std::function<void(const CMakeDep&)> emit_dep_find = [&](const CMakeDep& dep) {
+            if (!emitted_deps.insert(&dep).second)
+            {
+                return;
+            }
+            for (const CMakeDep* sub : dep.depends)
+            {
+                emit_dep_find(*sub);
+            }
+            emit_probe_vars(dep.options.probe_variables);
+            std::string dep_pkg = dep.options.package;
+            if (dep_pkg.empty() && !dep.options.targets.empty())
+            {
+                dep_pkg = dep.options.targets[0].substr(0, dep.options.targets[0].find("::"));
+            }
+            if (!dep_pkg.empty())
+            {
+                cm << "find_package(" << dep_pkg << " QUIET";
+                if (!dep.options.components.empty())
+                {
+                    cm << " COMPONENTS " << join(dep.options.components, " ");
+                }
+                cm << ")\n";
+            }
+        };
+        for (const CMakeDep* dep : d.depends)
         {
-            size_t eq = v.find('=');
-            cm << "set(" << v.substr(0, eq) << " \"" << (eq == std::string::npos ? "" : v.substr(eq + 1)) << "\")\n";
+            emit_dep_find(*dep);
         }
+        emit_probe_vars(o.probe_variables);
         cm << "find_package(" << package << " REQUIRED";
         if (!o.components.empty())
         {
