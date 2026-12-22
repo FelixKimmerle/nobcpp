@@ -4518,12 +4518,13 @@ class Planner
             job.inputs = cmd.inputs;
             if (cmd.tool)
             {
-                job.args.insert(job.args.begin(), s_.layout.output(*cmd.tool).generic_string());
+                job.args.insert(job.args.begin(), s_.layout.output(*cmd.tool).string());
             }
             // the program it runs is an input too, if this build makes it
-            if (!job.args.empty() && producer(job.args[0]) >= 0 && !contains(job.inputs, job.args[0]))
+            const std::string program = job.args.empty() ? "" : fs::path(job.args[0]).generic_string();
+            if (producer(program) >= 0 && !contains(job.inputs, program))
             {
-                job.inputs.push_back(job.args[0]);
+                job.inputs.push_back(program);
             }
             job.output = cmd.outputs[0];
             job.extra_outputs.assign(cmd.outputs.begin() + 1, cmd.outputs.end());
