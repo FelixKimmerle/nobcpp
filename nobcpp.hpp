@@ -72,6 +72,7 @@
 #endif
 #endif
 #include <sys/ioctl.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
 extern char** environ;
@@ -139,6 +140,35 @@ inline std::string str_lower(std::string s)
         c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     }
     return s;
+}
+
+// "295 MB", "1.2 GB"
+inline std::string format_memory(uint64_t bytes)
+{
+    const double mb = static_cast<double>(bytes) / (1 << 20);
+    return mb < 1000 ? strprintf("%.0f MB", mb) : strprintf("%.1f GB", mb / 1024);
+}
+
+// "8G", "1.5 GB", "800m" -> bytes; nullopt if it isn't a size with a unit.
+inline std::optional<uint64_t> parse_memory(const std::string& text)
+{
+    if (text.empty() || !std::isdigit(static_cast<unsigned char>(text[0])))
+    {
+        return std::nullopt;
+    }
+    char* end = nullptr;
+    const double number = std::strtod(text.c_str(), &end);
+    std::string unit = str_lower(end);
+    unit.erase(0, unit.find_first_not_of(' '));
+    for (const auto& [names, bytes] : {std::pair{std::set<std::string>{"m", "mb", "mib"}, 1 << 20},
+                                       std::pair{std::set<std::string>{"g", "gb", "gib"}, 1 << 30}})
+    {
+        if (names.contains(unit) && number > 0 && number < 1e6)
+        {
+            return static_cast<uint64_t>(number * bytes);
+        }
+    }
+    return std::nullopt;
 }
 
 inline void strip_cr(std::string& s)
@@ -680,7 +710,51 @@ struct ProcessResult
     int exit_code = -1;
     std::string output; // stdout and stderr merged, in the order they were written
     bool started = false;
+    // Peak memory of the largest process it consisted of (on Windows: of all together), in
+    // bytes. 0 if unknown.
+    uint64_t peak_memory = 0;
 };
+
+// Memory that new processes can use right now without pushing others into swap, and the
+// free swap space. Null where nobcpp can't tell (macOS).
+struct FreeMemory
+{
+    uint64_t ram = 0;
+    uint64_t swap = 0;
+};
+
+inline std::optional<FreeMemory> free_memory()
+{
+#ifdef _WIN32
+    MEMORYSTATUSEX status{};
+    status.dwLength = sizeof(status);
+    if (!GlobalMemoryStatusEx(&status))
+    {
+        return std::nullopt;
+    }
+    const uint64_t swap =
+        status.ullAvailPageFile > status.ullAvailPhys ? status.ullAvailPageFile - status.ullAvailPhys : 0;
+    return FreeMemory{status.ullAvailPhys, swap};
+#else
+    std::ifstream in("/proc/meminfo"); // "MemAvailable:   10479616 kB"
+    FreeMemory memory;
+    std::string name;
+    uint64_t kilobytes = 0;
+    while (in >> name >> kilobytes)
+    {
+        if (name == "MemAvailable:")
+        {
+            memory.ram = kilobytes * 1024;
+        }
+        else if (name == "SwapFree:")
+        {
+            memory.swap = kilobytes * 1024;
+        }
+        in.ignore(100, '\n');
+    }
+    return memory.ram > 0 ? std::optional(memory) : std::nullopt;
+#endif
+}
 
 // Pipes must not leak into children spawned concurrently by other threads, otherwise
 // a job's output pipe only reaches EOF once unrelated jobs exit. Pipe creation and
@@ -783,7 +857,7 @@ inline ProcessResult run_capture(const std::vector<std::string>& args, const fs:
         si.hStdInput = nul;
         si.hStdOutput = write_end;
         si.hStdError = write_end;
-        ok = CreateProcessA(nullptr, cmdline.data(), nullptr, nullptr, TRUE, 0, nullptr,
+        ok = CreateProcessA(nullptr, cmdline.data(), nullptr, nullptr, TRUE, CREATE_SUSPENDED, nullptr,
                             cwd_str.empty() ? nullptr : cwd_str.c_str(), &si, &pi);
         CloseHandle(write_end);
         if (nul != INVALID_HANDLE_VALUE)
@@ -797,6 +871,13 @@ inline ProcessResult run_capture(const std::vector<std::string>& args, const fs:
         CloseHandle(read_end);
         return {127, msg, false};
     }
+    // a job object measures the memory of the process and all processes it starts
+    HANDLE job = CreateJobObjectA(nullptr, nullptr);
+    if (job)
+    {
+        AssignProcessToJobObject(job, pi.hProcess);
+    }
+    ResumeThread(pi.hThread);
 
     ProcessResult result;
     result.started = true;
@@ -808,6 +889,15 @@ inline ProcessResult run_capture(const std::vector<std::string>& args, const fs:
     }
     CloseHandle(read_end);
     result.exit_code = wait_for_exit(pi);
+    if (job)
+    {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION info{};
+        if (QueryInformationJobObject(job, JobObjectExtendedLimitInformation, &info, sizeof(info), nullptr))
+        {
+            result.peak_memory = info.PeakJobMemoryUsed;
+        }
+        CloseHandle(job);
+    }
     return result;
 }
 
@@ -841,11 +931,24 @@ inline std::vector<char*> make_argv(const std::vector<std::string>& args)
 
 // Waits for a child to exit and returns its exit code. If a signal killed it, that is
 // 128 + the signal, explained in `output`.
-inline int wait_for_exit(pid_t pid, std::string& output)
+inline int wait_for_exit(pid_t pid, std::string& output, uint64_t* peak_memory = nullptr)
 {
     int status = 0;
-    while (waitpid(pid, &status, 0) == -1 && errno == EINTR)
+    struct rusage usage
     {
+    };
+    while (wait4(pid, &status, 0, &usage) == -1 && errno == EINTR)
+    {
+    }
+    if (peak_memory)
+    {
+#ifdef __APPLE__
+        const int unit = 1;
+#else
+        const int unit = 1024;
+#endif
+        // includes the processes the child waited for: g++ itself is small, its cc1plus is not
+        *peak_memory = static_cast<uint64_t>(usage.ru_maxrss) * unit;
     }
     if (WIFEXITED(status))
     {
@@ -972,7 +1075,7 @@ inline ProcessResult run_capture(const std::vector<std::string>& args, const fs:
         result.output.append(buffer, static_cast<size_t>(count));
     }
     close(fds[0]);
-    result.exit_code = wait_for_exit(pid, result.output);
+    result.exit_code = wait_for_exit(pid, result.output, &result.peak_memory);
     return result;
 }
 
@@ -2230,7 +2333,7 @@ class Target
 
 // ----------------------------------------------------------------------------------
 // Build cache: per output file the command hash, the time the command was started,
-// the last duration and the discovered header dependencies.
+// the last duration, the peak memory and the discovered header dependencies.
 // ----------------------------------------------------------------------------------
 
 struct CacheEntry
@@ -2238,12 +2341,13 @@ struct CacheEntry
     uint64_t hash = 0;
     int64_t stamp = 0; // file_time_type ticks when the job started
     double seconds = 0;
+    uint64_t memory = 0; // peak in bytes, 0: unknown
     std::string display;
     std::string source; // compile jobs: the source file (its object goes when it is deleted)
     std::vector<std::string> deps;
     std::string diagnostics; // compiler output of the last successful run (warnings)
 
-    // Runs again in the next build. Only its duration is still useful.
+    // Runs again in the next build. Only its duration and memory are still useful.
     void mark_outdated()
     {
         hash = 0;
@@ -2350,6 +2454,10 @@ class Cache
             {
                 current->source = value;
             }
+            else if (current && kind == 'M')
+            {
+                current->memory = std::strtoull(value.c_str(), nullptr, 10);
+            }
             else if (current && kind == 'O')
             {
                 current->diagnostics = unescape_line(value);
@@ -2373,6 +2481,10 @@ class Cache
         {
             out << "E\t" << hex64(e.hash) << "\t" << e.stamp << "\t" << e.seconds << "\t" << output << "\t" << e.display
                 << "\n";
+            if (e.memory > 0)
+            {
+                out << "M\t" << e.memory << "\n";
+            }
             if (!e.source.empty())
             {
                 out << "S\t" << e.source << "\n";
@@ -2447,6 +2559,7 @@ struct Job
     bool foreign = false;  // compiled by a Language's compiler (no C++ color flags)
     double estimate = 1.0; // seconds, or relative weight if nothing was ever timed
     uint64_t source_bytes = 0;
+    uint64_t memory = 0;   // expected peak in bytes, 0: never measured
     double priority = 0.0; // estimate + longest chain of dependents (critical path)
 
     JobState state = JobState::UpToDate;
@@ -3410,7 +3523,7 @@ inline const std::vector<std::pair<std::string, std::string>>& command_help()
         {"clean", "remove the active profile's build directory"},
         {"cleanall", "remove the whole build directory, including the timing history"},
         {"compdb", "write compile_commands.json without building"},
-        {"stats", "show how long each translation unit took to compile"},
+        {"stats", "show how long each translation unit took to compile and how much memory it needed"},
         {"warnings", "replay stored warnings of all files: warnings [path filter...]"},
         {"tree", "show targets, sources and dependencies"},
         {"update", "move tags/branches of fetched dependencies to their latest commit: update [names...]"},
@@ -3432,6 +3545,7 @@ struct Options
     std::vector<std::string> profiles;    // from -p
     std::vector<std::string> run_args;    // after --
     int jobs = 0;
+    std::optional<uint64_t> max_ram; // bytes, 0: no limit
     bool verbose = false;
     bool fail_fast = false;
     bool offline = false;
@@ -3608,8 +3722,9 @@ class CommandLine
 
     static void check_option_name(const std::string& name)
     {
-        static const std::set<std::string> builtin = {"help", "verbose", "fail-fast", "offline", "no-color", "color",
-                                                      "jobs", "profile", "cxx",       "cc",      "build-dir"};
+        static const std::set<std::string> builtin = {"help",     "verbose", "fail-fast", "offline",
+                                                      "no-color", "color",   "max-ram",   "jobs",
+                                                      "profile",  "cxx",     "cc",        "build-dir"};
         if (builtin.contains(name))
         {
             console().error("option '--" + name + "' is reserved by nobcpp");
@@ -3627,6 +3742,16 @@ class CommandLine
             usage_error("invalid job count '" + text + "'");
         }
         return jobs;
+    }
+
+    uint64_t parse_max_ram(const std::string& text) const
+    {
+        const auto bytes = text == "off" ? 0 : parse_memory(text);
+        if (!bytes)
+        {
+            usage_error("invalid memory size '" + text + "', use e.g. 8G, 1500M or off");
+        }
+        return *bytes;
     }
 
     ColorMode parse_color(const std::string& text) const
@@ -3703,6 +3828,10 @@ class CommandLine
             else if (arg.size() > 2 && arg.starts_with("-j") && std::isdigit(static_cast<unsigned char>(arg[2])))
             {
                 options_.jobs = parse_jobs(arg.substr(2)); // -j8
+            }
+            else if (takes_value("--max-ram"))
+            {
+                options_.max_ram = parse_max_ram(value);
             }
             else if (takes_value("--profile") || takes_value("-p"))
             {
@@ -4159,7 +4288,7 @@ class Planner
     {
         for (const auto& [output, e] : s_.cache.entries)
         {
-            seconds_by_display_[e.display] = e.seconds;
+            entry_by_display_[e.display] = &e;
         }
         for (const auto& t : s_.targets.all())
         {
@@ -4174,6 +4303,7 @@ class Planner
             plan_target(*t);
         }
         estimate_unknown_durations();
+        take_memory_from_other_profiles();
         // jobs are created in dependency order, so walk backwards for critical paths
         for (auto job = graph_.jobs.rbegin(); job != graph_.jobs.rend(); ++job)
         {
@@ -4196,7 +4326,7 @@ class Planner
     std::unordered_map<const Target*, int> job_by_target_; // -1: nothing to build
     std::unordered_map<const Target*, std::vector<int>> command_jobs_;
     std::set<const Target*> pic_targets_; // shared libs and everything linked into them
-    std::unordered_map<std::string, double> seconds_by_display_;
+    std::unordered_map<std::string, const CacheEntry*> entry_by_display_;
     std::unordered_map<std::string, std::optional<fs::file_time_type>> mtimes_;
 
     void mark_pic(const Target& t)
@@ -4275,13 +4405,15 @@ class Planner
         if (auto it = s_.cache.entries.find(job.output); it != s_.cache.entries.end())
         {
             job.estimate = it->second.seconds;
+            job.memory = it->second.memory;
             job.has_history = true;
         }
-        else if (auto by_source = seconds_by_display_.find(job.display); by_source != seconds_by_display_.end())
+        else if (auto by_source = entry_by_display_.find(job.display); by_source != entry_by_display_.end())
         {
             // same source, different output path (e.g. after nobcpp changed the object
             // layout): its duration is still the best estimate
-            job.estimate = by_source->second;
+            job.estimate = by_source->second->seconds;
+            job.memory = by_source->second->memory;
             job.has_history = true;
         }
         job.dirty = is_dirty(job);
@@ -4510,6 +4642,46 @@ class Planner
         return add_job(std::move(job));
     }
 
+    // The first build of a profile: other profiles (release, asan, ...) know roughly how much
+    // memory the same files and links need.
+    void take_memory_from_other_profiles()
+    {
+        auto wanted = [](const Job& j) { return j.dirty && j.memory == 0 && !j.args.empty(); };
+        if (std::none_of(graph_.jobs.begin(), graph_.jobs.end(), wanted))
+        {
+            return;
+        }
+        // sources by their name, outputs by their path inside the profile's directory
+        auto key = [](const std::string& display, const fs::path& dir) {
+            const std::string prefix = dir.generic_string() + "/";
+            return display.starts_with(prefix) ? display.substr(prefix.size()) : display;
+        };
+        std::unordered_map<std::string, uint64_t> known;
+        std::error_code ec;
+        for (const auto& dir : fs::directory_iterator(s_.layout.out_dir.parent_path(), ec))
+        {
+            const fs::path file = dir.path() / s_.layout.cache_file().filename();
+            if (dir.path() == s_.layout.out_dir || !fs::exists(file, ec))
+            {
+                continue;
+            }
+            Cache other;
+            other.load(file);
+            for (const auto& [output, e] : other.entries)
+            {
+                uint64_t& memory = known[key(e.display, dir.path())];
+                memory = std::max(memory, e.memory);
+            }
+        }
+        for (auto& j : graph_.jobs)
+        {
+            if (auto it = known.find(key(j.display, s_.layout.out_dir)); wanted(j) && it != known.end())
+            {
+                j.memory = it->second;
+            }
+        }
+    }
+
     // Files without a recorded time (new, or never compiled successfully) are estimated
     // from their size with a model fitted to all timed files (see SizeModel). With no
     // timing at all, estimates become relative weights (size^0.25) for the progress bar
@@ -4586,6 +4758,7 @@ class Executor
         int jobs = 0; // 0: number of cores
         bool verbose = false;
         bool fail_fast = false;
+        std::optional<uint64_t> max_ram{}; // bytes, 0: no limit, null: what is available
     };
 
     struct Result
@@ -4594,6 +4767,8 @@ class Executor
         double wall = 0;
         int threads = 0;
         std::optional<double> forecast; // predicted wall time, if every job was timed before
+        uint64_t memory_limit = 0;      // bytes, 0: none
+        bool waited_for_memory = false; // cores were idle because of it
     };
 
     Executor(JobGraph& graph, const Settings& settings) : graph_(graph), s_(settings)
@@ -4621,20 +4796,35 @@ class Executor
                 std::count_if(j.deps.begin(), j.deps.end(), [&](int d) { return graph_.jobs[d].dirty; }));
             if (j.pending_deps == 0)
             {
-                ready_.push(id);
+                ready_.insert(id);
             }
         }
         if (todo_.empty())
         {
             return result;
         }
+        for (const Job& j : graph_.jobs)
+        {
+            if (j.memory > 0)
+            {
+                add_memory_sample(j.type, j.memory);
+            }
+        }
+        const std::optional<FreeMemory> free = free_memory();
+        memory_limit_ = s_.max_ram.value_or(free ? free->ram : 0);
+
         outstanding_ = static_cast<int>(todo_.size());
         const int cores = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
         parallel_ = std::min(s_.jobs > 0 ? s_.jobs : cores, outstanding_);
         result.threads = parallel_;
         if (graph_.timing_known)
         {
-            result.forecast = std::max(total_estimate_ / parallel_, critical);
+            double memory_seconds = 0;
+            for (int id : todo_)
+            {
+                memory_seconds += memory_time(graph_.jobs[id], graph_.jobs[id].estimate);
+            }
+            result.forecast = remaining_time(total_estimate_, critical, outstanding_, memory_seconds);
         }
 
         start_ = SteadyClock::now();
@@ -4653,6 +4843,10 @@ class Executor
                     console().set_status(render_status());
                 }
                 changed_.wait_for(lock, std::chrono::milliseconds(100));
+                if (waiting_for_memory_)
+                {
+                    changed_.notify_all(); // another program may have freed some
+                }
             }
             stop_ = true;
         }
@@ -4663,6 +4857,8 @@ class Executor
         }
         console().clear_status();
         result.wall = seconds_since(start_);
+        result.memory_limit = memory_limit_;
+        result.waited_for_memory = waited_for_memory_;
 
         for (int id : todo_)
         {
@@ -4676,12 +4872,13 @@ class Executor
     }
 
   private:
-    struct ByPriority
+    struct ByPriority // the most urgent first
     {
         const JobGraph& graph;
         bool operator()(int a, int b) const
         {
-            return graph.jobs[a].priority < graph.jobs[b].priority;
+            const double pa = graph.jobs[a].priority, pb = graph.jobs[b].priority;
+            return pa != pb ? pa > pb : a < b;
         }
     };
 
@@ -4694,13 +4891,77 @@ class Executor
 
     std::mutex mutex_; // guards everything below and the states of the jobs
     std::condition_variable changed_;
-    std::priority_queue<int, std::vector<int>, ByPriority> ready_{ByPriority{graph_}}; // jobs that can start
-    int outstanding_ = 0; // jobs neither finished nor skipped
+    std::set<int, ByPriority> ready_{ByPriority{graph_}}; // jobs that can start
+    int outstanding_ = 0;                                 // jobs neither finished nor skipped
     int finished_ = 0;
     int running_ = 0;
     double done_estimate_ = 0;
     bool stop_ = false; // start no more jobs
     bool any_failed_ = false;
+
+    uint64_t memory_limit_ = 0;                         // bytes, 0: none
+    uint64_t reserved_ = 0;                             // expected peaks of the running jobs
+    std::map<JobType, std::vector<uint64_t>> measured_; // sorted peaks, see expected_memory()
+    uint64_t free_now_ = 0;                             // see free_now()
+    SteadyClock::time_point free_now_read_;
+    bool waiting_for_memory_ = false; // right now
+    bool waited_for_memory_ = false;  // at some point
+
+    void add_memory_sample(JobType type, uint64_t memory)
+    {
+        auto& samples = measured_[type];
+        samples.insert(std::upper_bound(samples.begin(), samples.end(), memory), memory);
+    }
+
+    // The peak memory a job will probably need. If it never ran: more than 90% of the jobs of
+    // its kind did, and while only a few are known (small files finish first) at least 512 MB.
+    uint64_t expected_memory(const Job& job) const
+    {
+        if (job.memory > 0)
+        {
+            return job.memory;
+        }
+        const bool big = job.type == JobType::Compile || job.type == JobType::Link;
+        const auto it = measured_.find(job.type);
+        const size_t count = it == measured_.end() ? 0 : it->second.size();
+        const uint64_t high = count ? it->second[count * 9 / 10] : 0;
+        return big && count < 20 ? std::max<uint64_t>(high, 512 << 20) : high;
+    }
+
+    // Free memory of the system, other programs included. Swap only counts if the user gave a
+    // limit: then they decided how much to use.
+    uint64_t free_now()
+    {
+        if (free_now_ == 0 || seconds_since(free_now_read_) > 0.05)
+        {
+            const std::optional<FreeMemory> free = free_memory();
+            free_now_ = !free ? UINT64_MAX : free->ram + (s_.max_ram ? free->swap : 0);
+            free_now_read_ = SteadyClock::now();
+        }
+        return free_now_;
+    }
+
+    // Called with the mutex held: the most urgent job that fits into memory next to the running
+    // ones, or -1. When nothing runs, any job may start, or one above the limit never could.
+    int next_job()
+    {
+        waiting_for_memory_ = false;
+        if (ready_.empty())
+        {
+            return -1;
+        }
+        if (memory_limit_ == 0 || running_ == 0)
+        {
+            return *ready_.begin();
+        }
+        const uint64_t unreserved = memory_limit_ > reserved_ ? memory_limit_ - reserved_ : 0;
+        const uint64_t room = std::min(unreserved, free_now());
+        const auto fits = std::find_if(ready_.begin(), ready_.end(),
+                                       [&](int id) { return expected_memory(graph_.jobs[id]) <= room; });
+        waiting_for_memory_ = fits == ready_.end();
+        waited_for_memory_ |= waiting_for_memory_;
+        return waiting_for_memory_ ? -1 : *fits;
+    }
 
     // What every worker thread does.
     void work()
@@ -4708,14 +4969,16 @@ class Executor
         std::unique_lock<std::mutex> lock(mutex_);
         while (true)
         {
-            changed_.wait(lock, [this] { return !ready_.empty() || outstanding_ == 0 || stop_; });
-            if (stop_ || ready_.empty())
+            int id = -1;
+            changed_.wait(lock, [&] { return stop_ || outstanding_ == 0 || (id = next_job()) >= 0; });
+            if (id < 0 || stop_)
             {
                 return;
             }
-            const int id = ready_.top();
-            ready_.pop();
+            ready_.erase(id);
             Job& job = graph_.jobs[id];
+            const uint64_t reserved = expected_memory(job);
+            reserved_ += reserved;
             job.state = JobState::Running;
             job.started = SteadyClock::now();
             ++running_;
@@ -4725,6 +4988,7 @@ class Executor
 
             lock.lock();
             --running_;
+            reserved_ -= reserved;
             finish(id);
             changed_.notify_all();
         }
@@ -4741,12 +5005,16 @@ class Executor
         done_estimate_ += job.estimate;
         if (ok)
         {
+            if (job.result.peak_memory > 0)
+            {
+                add_memory_sample(job.type, job.result.peak_memory);
+            }
             for (int d : job.dependents)
             {
                 Job& dep = graph_.jobs[d];
                 if (dep.state == JobState::Pending && --dep.pending_deps == 0)
                 {
-                    ready_.push(d);
+                    ready_.insert(d);
                 }
             }
         }
@@ -4914,10 +5182,18 @@ class Executor
         bool from_sizes; // (partly) estimated from file sizes, not from recorded times
     };
 
-    // The remaining time if `work` seconds of jobs are left, of which `longest` can't run in parallel.
-    double remaining_time(double work, double longest, int unfinished) const
+    // The remaining time if `work` seconds of jobs are left, of which `longest` can't run in
+    // parallel, and the memory limit alone makes them take `memory_seconds`.
+    double remaining_time(double work, double longest, int unfinished, double memory_seconds = 0) const
     {
-        return std::max({work / std::max(1, std::min(parallel_, unfinished)), longest, 0.0});
+        return std::max({work / std::max(1, std::min(parallel_, unfinished)), longest, memory_seconds, 0.0});
+    }
+
+    // How long a job occupies the whole memory limit: 10s with a tenth of it count as 1s.
+    double memory_time(const Job& job, double seconds) const
+    {
+        const double share = memory_limit_ ? static_cast<double>(expected_memory(job)) / memory_limit_ : 0;
+        return seconds * std::min(share, 1.0);
     }
 
     static bool is_unfinished(const Job& j)
@@ -4930,6 +5206,7 @@ class Executor
     {
         double work = total_estimate_ - done_estimate_;
         double critical = 0;
+        double memory_seconds = 0;
         int unfinished = 0;
         bool from_sizes = false;
         for (int id : todo_)
@@ -4941,11 +5218,12 @@ class Executor
             }
             const double ran = j.state == JobState::Running ? seconds_since(j.started) : 0;
             work -= std::min(ran, j.estimate * 0.95);
+            memory_seconds += memory_time(j, std::max(0.0, j.estimate - ran));
             critical = std::max(critical, j.priority - ran);
             from_sizes |= !j.has_history;
             ++unfinished;
         }
-        return {remaining_time(work, critical, unfinished), from_sizes};
+        return {remaining_time(work, critical, unfinished, memory_seconds), from_sizes};
     }
 
     // Nothing was timed before: once enough files compiled, fit the size model to this
@@ -5020,6 +5298,10 @@ class Executor
             const std::string text = "~" + format_duration(forecast->seconds) + " left (≈" +
                                      format_duration(elapsed + forecast->seconds) + ")";
             status += "  " + (forecast->from_sizes ? c.paint("33", text) : c.blue(text));
+        }
+        if (waiting_for_memory_)
+        {
+            status += "  " + c.yellow("waiting for memory");
         }
         std::vector<std::pair<SteadyClock::time_point, std::string>> running; // the oldest first
         for (int id : todo_)
@@ -5099,6 +5381,7 @@ inline void record_build(Cache& cache, const JobGraph& graph, const Executor::Re
             e.hash = hash_args(j.args);
             e.stamp = j.stamp;
             e.seconds = j.seconds;
+            e.memory = j.result.peak_memory;
             e.display = j.display;
             e.diagnostics = has_text(j.diagnostics) ? j.diagnostics : "";
             if (j.type == JobType::Compile)
@@ -5278,6 +5561,11 @@ class Reporter
             }
             s += c.dim("  slowest: " + join(slow, " · ") + "  (see '" + program_ + " stats')") + "\n";
         }
+        if (r.waited_for_memory)
+        {
+            s += c.dim("  some jobs waited for memory (limit " + format_memory(r.memory_limit) + ", see --max-ram)") +
+                 "\n";
+        }
         c.print(s);
     }
 
@@ -5342,12 +5630,14 @@ class Reporter
         std::sort(recorded.begin(), recorded.end(),
                   [](const Job* a, const Job* b) { return a->estimate > b->estimate; });
 
-        std::string s = c.bold("Job times") + c.dim(" (" + profile_ + ", the most recent run of each job)") + "\n";
+        std::string s =
+            c.bold("Job times and peak memory") + c.dim(" (" + profile_ + ", the most recent run of each job)") + "\n";
         const double max = std::max(recorded[0]->estimate, 1e-9);
         for (const Job* j : recorded)
         {
-            s += strprintf("%9s %5.1f%% ", format_duration(j->estimate).c_str(),
-                           100.0 * j->estimate / std::max(sum, 1e-9)) +
+            s += strprintf("%9s %5.1f%% %8s ", format_duration(j->estimate).c_str(),
+                           100.0 * j->estimate / std::max(sum, 1e-9),
+                           j->memory ? format_memory(j->memory).c_str() : "") +
                  c.cyan(bar_text(j->estimate / max, 30, " ")) + " " + j->display + "\n";
         }
 
@@ -5356,9 +5646,9 @@ class Reporter
         const int job_count = static_cast<int>(g.jobs.size());
         const int cores = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
         const int max_threads = std::min(jobs_option > 0 ? jobs_option : cores, job_count);
-        const double fastest = simulate_full_build(g, max_threads, critical.chain);
+        const double fastest = simulate_full_build(g, max_threads, critical.chain).seconds;
         int useful = 1;
-        while (useful < max_threads && simulate_full_build(g, useful, critical.chain) > fastest * 1.01)
+        while (useful < max_threads && simulate_full_build(g, useful, critical.chain).seconds > fastest * 1.01)
         {
             ++useful;
         }
@@ -5415,6 +5705,12 @@ class Reporter
         {
             note("limited by " + quantity(max_threads, "thread") + (jobs_option > 0 ? " (-j)" : " (cores)") +
                  ", more would still help");
+        }
+        if (const uint64_t memory = simulate_full_build(g, max_threads, critical.chain).memory)
+        {
+            s += c.bold(strprintf("%-16s %9s  ", "peak memory", format_memory(memory).c_str())) +
+                 c.dim("with -j" + std::to_string(max_threads) + ", if the jobs of that build peak at the same time") +
+                 "\n";
         }
         c.print(s);
     }
@@ -5490,9 +5786,15 @@ class Reporter
         return block;
     }
 
-    // Duration of a full build with `parallel` jobs, scheduled like execute() does
-    // (longest remaining chain first), using the recorded durations.
-    static double simulate_full_build(const JobGraph& g, int parallel, const std::vector<double>& priority)
+    struct Simulation
+    {
+        double seconds = 0;
+        uint64_t memory = 0; // the most that jobs running at the same time need
+    };
+
+    // A full build with `parallel` jobs, scheduled like the Executor does (longest remaining
+    // chain first) without a memory limit, using the recorded durations and memory.
+    static Simulation simulate_full_build(const JobGraph& g, int parallel, const std::vector<double>& priority)
     {
         const int n = static_cast<int>(g.jobs.size());
         std::vector<int> pending(n);
@@ -5509,6 +5811,7 @@ class Reporter
         using Running = std::pair<double, int>; // finish time, job
         std::priority_queue<Running, std::vector<Running>, std::greater<Running>> running;
         double now = 0;
+        uint64_t memory = 0, peak = 0;
         while (!ready.empty() || !running.empty())
         {
             while (static_cast<int>(running.size()) < parallel && !ready.empty())
@@ -5516,9 +5819,12 @@ class Reporter
                 int id = ready.top();
                 ready.pop();
                 running.emplace(now + g.jobs[id].estimate, id);
+                memory += g.jobs[id].memory;
             }
+            peak = std::max(peak, memory);
             auto [finish, id] = running.top();
             running.pop();
+            memory -= g.jobs[id].memory;
             now = finish;
             for (int d : g.jobs[id].dependents)
             {
@@ -5528,7 +5834,7 @@ class Reporter
                 }
             }
         }
-        return now;
+        return {now, peak};
     }
 };
 
@@ -7204,6 +7510,8 @@ class Build
         s += c.bold("\noptions:\n");
         s += "  -p, --profile a,b  select profiles (same as naming them)\n";
         s += "  -j, --jobs N       parallel jobs (default: number of cores)\n";
+        s += "      --max-ram SIZE start fewer jobs at once if they need more memory, e.g. 8G, or off\n";
+        s += "                     (default: the RAM available when the build starts)\n";
         s += "  -v, --verbose      print every command\n";
         s += "      --fail-fast    stop starting new jobs after the first failure\n";
         s += "      --offline      never download, use already fetched sources in build/_deps/src\n";
@@ -7251,7 +7559,7 @@ class Build
             console().println(console().dim("compiler: " + tc.full_cxx_spec() + " (" + family_name(tc.family) + ", " +
                                             tc.version + ")"));
         }
-        const Executor::Result result = Executor(graph, {tc, o.jobs, o.verbose, o.fail_fast}).run();
+        const Executor::Result result = Executor(graph, {tc, o.jobs, o.verbose, o.fail_fast, o.max_ram}).run();
         record_build(cache, graph, result, s.layout, full_build, deps_.tracked_roots());
         const Reporter report = reporter(s);
         report.diagnostics(graph);

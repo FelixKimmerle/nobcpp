@@ -193,6 +193,19 @@ inline std::shared_ptr<nob::Target> add_astra(nob::Scope s)
 
 ASTra's own `nobcpp.cpp` calls `add_astra(b.scope("."))`, another project `add_astra(b.scope("../ASTra"))` and lists `"../ASTra/astra_build.hpp"` in the dependencies of `rebuild_self`. Relative paths given to a scope's targets (sources, include directories, objects, copies) are relative to its root; command arguments are passed unchanged, `s.path("gpu/x.hip")` makes them relative to the root. Options, probes and target names are shared by all scopes.
 
+### Memory
+
+nobcpp records the peak memory of every job. A new job starts when the expected peaks of all running jobs and its own fit into the limit, and when that much memory is really free at the moment. If the next job doesn't fit, a smaller one goes first; one job always runs, however big it is.
+
+| | |
+|---|---|
+| default | the RAM that is available when the build starts, swap is never planned in |
+| `--max-ram 8G` | at most that much |
+| `--max-ram 48G` with 32 GB of RAM | also use 16 GB of swap, on purpose |
+| `--max-ram off` | only `-j` limits the build |
+
+Files without a record take the value of another profile. In the very first build they count as much as the big ones among the files compiled so far, at least 512 MB until 20 are known, so that build can still go over the limit. Two things are not covered: `cmake()` dependencies, which are built by their own build system, and a parallel LTO link (`-flto=auto`), of whose processes only the largest is recorded. On macOS there is no default limit, `--max-ram` works.
+
 ### Names, compilers and build directories
 
 - A library and an executable may share a name (`libastra.a` and `astra`); `run astra` runs the executable.
@@ -210,6 +223,7 @@ Builds every example from scratch in `tests/tmp/` and checks incremental builds,
 ## Features
 
 - **Parallel builds** scheduled by critical path, using the durations of previous builds.
+- **Memory aware:** jobs only start while their expected memory fits into the RAM that was available when the build started, so many cores with little RAM don't end in swap or the OOM killer, see [Memory](#memory).
 - **Incremental builds** that also notice changed flags, deleted headers and profile switches.
 - **Automatic header dependency tracking** (`-MD` / `/showIncludes`).
 - **Composable profiles:** `debug`, `release`, `relwithdebinfo`, `asan`, `tsan` built in, each combination gets its own build directory (`build/release-asan/`).
@@ -220,7 +234,7 @@ Builds every example from scratch in `tests/tmp/` and checks incremental builds,
 - **Custom steps:** `target->add_command({"glslc", "a.vert", "-o", out}, {"a.vert"}, {out})` reruns when an input changes (and waits for any input produced by an earlier job, such as a linked library), `add_copy(from, to)` copies files or directories (e.g. resources next to the executable), `b.custom("shaders")` groups them. `output_name` overrides a file name (Python modules).
 - **Flag precedence:** global flags < profile < flags of linked libraries < the target's own flags, so `imgui->flags.opt = nob::Opt::O3` stays optimized in debug builds and `imgui->flags.sanitize = false` opts a target out of profile sanitizers.
 - **Progress with a remaining time:** elapsed time plus `~12s left (≈20s)`, blue when it comes from recorded job times, yellow when part of it is estimated. Durations are kept across `clean`/`rebuild` (a failed compile keeps the last good time). New files are estimated from their size with a model fitted to the timed ones (`t = a·size^k`, k is usually ~0.2: includes matter more than size). Without any history the forecast appears once the build has timed enough files itself. The summary shows how good the forecast was.
-- **Build stats:** `./nobcpp stats` shows how long every translation unit took.
+- **Build stats:** `./nobcpp stats` shows how long every translation unit took, how much memory it needed, and the peak a full build can reach.
 - **compile_commands.json** is written on every build.
 
 ## Goals

@@ -437,6 +437,37 @@ int main(int argc, char** argv)
         t.check(cpp == "cl /nologo /EHsc /std:c++20 /showIncludes /c a.cpp /Foa.obj", "and of a C++ source", cpp);
     }
 
+    if (t.begin("memory", "tests/fixtures/memory"))
+    {
+        // builds everything again and returns how many of the commands ran at the same time
+        auto at_once = [&](const std::vector<std::string>& args, const std::string& what, const std::string& output) {
+            t.write("hog.log", "");
+            t.expect(t.nob(args), 0, {"built", output}, {}, what);
+            int now = 0, most = 0;
+            for (char event : nob::read_file(t.dir() / "hog.log").value_or(""))
+            {
+                now += event == '+' ? 1 : -1;
+                most = std::max(most, now);
+            }
+            return most;
+        };
+        int most = at_once({"-j6", "--max-ram", "off", "build"}, "first build, no limit", "");
+        t.check(most > 2, "without a limit many jobs run at once", std::to_string(most));
+        t.expect(t.nob({"stats"}), 0, {"peak memory", " MB "}, {}, "stats shows the memory");
+        most = at_once({"-j6", "--max-ram", "200M", "rebuild"}, "limited build", "limit 200 MB");
+        t.check(most == 2, "a limit of 200 MB runs two 80 MB jobs at once", std::to_string(most));
+        most = at_once({"-j6", "--max-ram=10M", "rebuild"}, "a limit that is too small for any job", "limit 10 MB");
+        t.check(most == 1, "runs them one by one", std::to_string(most));
+        most = at_once({"-j6", "--max-ram", "200M", "release", "build"}, "first build of another profile", "");
+        t.check(most == 2, "takes the memory from the debug build", std::to_string(most));
+        t.expect(t.nob({"--max-ram", "8"}), 2, {"invalid memory size '8'"}, {}, "a size needs a unit");
+
+        t.check(nob::parse_memory("1.5 GB") == 1536ull << 20 && nob::parse_memory("48g") == 48ull << 30 &&
+                    nob::parse_memory("800MiB") == 800ull << 20 && !nob::parse_memory("G") &&
+                    !nob::parse_memory("-1G") && !nob::parse_memory("0M") && !nob::parse_memory("8 parsecs"),
+                "memory sizes");
+    }
+
     if (t.begin("shared_lib", "examples/02_shared_lib"))
     {
         t.expect(t.nob({"run"}), 0, {"plugin says 42"}, {}, "static lib inside a shared lib");
