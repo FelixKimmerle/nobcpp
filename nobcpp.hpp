@@ -34,10 +34,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <list>
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -1194,7 +1194,8 @@ enum class Warnings
 // Members are declared in the order designated initializers have to use.
 struct Flags
 {
-    std::optional<int> std{}; // 17, 20, 23, ...
+    std::optional<int> std{};   // C++ sources: 17, 20, 23, ...
+    std::optional<int> c_std{}; // C sources: 99, 11, 17, 23 (default: whatever the compiler defaults to)
     std::optional<Opt> opt{};
     std::optional<bool> debug_info{};
     std::optional<Warnings> warnings{};
@@ -1219,6 +1220,7 @@ struct Flags
             }
         };
         override_with(std, other.std);
+        override_with(c_std, other.c_std);
         override_with(opt, other.opt);
         override_with(debug_info, other.debug_info);
         override_with(warnings, other.warnings);
@@ -1305,6 +1307,33 @@ inline bool compile_and_link_flag(const std::string& a)
            a.starts_with("-fprofile-use");
 }
 
+// Flags in `compile_flags` that only C++ knows: C sources of the same target are compiled
+// without them, compilers warn about them or reject them.
+inline bool cxx_only_flag(const std::string& a)
+{
+    static const std::set<std::string> flags = {"-fno-rtti",
+                                                "-frtti",
+                                                "-fpermissive",
+                                                "-fvisibility-inlines-hidden",
+                                                "-fconcepts",
+                                                "-fcoroutines",
+                                                "-fchar8_t",
+                                                "-fno-char8_t",
+                                                "-Weffc++",
+                                                "-Wold-style-cast",
+                                                "-Wuseless-cast",
+                                                "-Woverloaded-virtual",
+                                                "-Wreorder",
+                                                "-Wnon-virtual-dtor",
+                                                "-Wsuggest-override",
+                                                "-fno-threadsafe-statics",
+                                                "/GR",
+                                                "/GR-"};
+    return flags.contains(a) || a.starts_with("-std=c++") || a.starts_with("-std=gnu++") || a.starts_with("/std:c++") ||
+           a.starts_with("-stdlib=") || a.starts_with("-ftemplate-") || a.starts_with("/EH") ||
+           a.starts_with("/Zc:__cplusplus");
+}
+
 // Removes repeated switches (-fopenmp from the script and from OpenBLAS, the same -D or
 // -isystem from two libraries). Only flags known to stand alone are touched, everything
 // else (libraries, files, -Wl,..., options with a separate value like "-z now") keeps
@@ -1370,6 +1399,11 @@ inline void append_gcc_preprocessor_flags(std::vector<std::string>& cmd, const F
     }
 }
 
+inline bool is_c_source(const fs::path& p)
+{
+    return p.extension() == ".c";
+}
+
 struct Toolchain
 {
     std::vector<std::string> cxx;         // optional launcher (e.g. ccache) + compiler
@@ -1415,6 +1449,19 @@ struct Toolchain
             return std > 20 ? "/std:c++latest" : "/std:c++" + std::to_string(std);
         }
         return "-std=c++" + std::to_string(std);
+    }
+
+    std::string c_std_flag(int std) const
+    {
+        if (msvc_like())
+        {
+            if (std == 11 || std == 17)
+            {
+                return "/std:c" + std::to_string(std);
+            }
+            return std == 23 ? "/std:clatest" : ""; // no C99 mode, but the default accepts most of it
+        }
+        return "-std=c" + std::to_string(std);
     }
 
     std::string output_name(const std::string& name, Kind kind) const
@@ -1491,19 +1538,27 @@ struct Toolchain
         return {"-fsanitize=" + join(f.sanitizers, ","), "-fno-omit-frame-pointer"};
     }
 
-    std::vector<std::string> compile_flags(const Flags& f, bool pic) const
+    std::vector<std::string> compile_flags(const Flags& f, bool pic, bool c = false) const
     {
-        std::vector<std::string> out = msvc_like() ? msvc_compile_flags(f) : gcc_compile_flags(f, pic);
+        std::vector<std::string> out = msvc_like() ? msvc_compile_flags(f, c) : gcc_compile_flags(f, pic, c);
         append(out, sanitizers(f));
         append(out, f.compile_flags);
         return dedupe_flags(out);
     }
 
+    // C sources are compiled as C, but by the same compiler driver as the C++ ones ("g++ -x c"
+    // runs exactly what gcc runs): no second compiler to find that has to match it.
     std::vector<std::string> compile_command(const Flags& f, const std::string& src, const std::string& obj,
                                              const std::string& depfile, bool pic) const
     {
+        const bool c = is_c_source(src);
         std::vector<std::string> cmd = base_command();
-        append(cmd, compile_flags(f, pic));
+        append(cmd, compile_flags(f, pic, c));
+        if (c)
+        {
+            std::erase_if(cmd, cxx_only_flag);
+            append(cmd, msvc_like() ? std::vector<std::string>{"/TC"} : std::vector<std::string>{"-x", "c"});
+        }
         if (msvc_like())
         {
             append(cmd, {"/showIncludes", "/c", src, "/Fo" + obj});
@@ -1534,13 +1589,20 @@ struct Toolchain
     }
 
   private:
-    std::vector<std::string> msvc_compile_flags(const Flags& f) const
+    // The language standard, for C++ or C sources.
+    void append_std_flag(std::vector<std::string>& out, const Flags& f, bool c) const
+    {
+        const std::optional<int>& std = c ? f.c_std : f.std;
+        if (const std::string flag = !std ? "" : c ? c_std_flag(*std) : std_flag(*std); !flag.empty())
+        {
+            out.push_back(flag);
+        }
+    }
+
+    std::vector<std::string> msvc_compile_flags(const Flags& f, bool c) const
     {
         std::vector<std::string> out = {"/nologo", "/EHsc"};
-        if (f.std)
-        {
-            out.push_back(std_flag(*f.std));
-        }
+        append_std_flag(out, f, c);
         if (f.opt)
         {
             const char* flags[] = {"/Od", "/Od", "/O1", "/O2", "/O2", "/O1"}; // O0, Og, O1, O2, O3, Os
@@ -1582,13 +1644,10 @@ struct Toolchain
         return out;
     }
 
-    std::vector<std::string> gcc_compile_flags(const Flags& f, bool pic) const
+    std::vector<std::string> gcc_compile_flags(const Flags& f, bool pic, bool c) const
     {
         std::vector<std::string> out;
-        if (f.std)
-        {
-            out.push_back(std_flag(*f.std));
-        }
+        append_std_flag(out, f, c);
         if (f.opt)
         {
             out.push_back(gcc_opt_flag(*f.opt));
@@ -1820,14 +1879,14 @@ inline std::string default_compiler()
 // Targets
 // ----------------------------------------------------------------------------------
 
-// Extensions add_sources() picks up: C++ plus those of Build::add_language().
+// Extensions add_sources() picks up: C++, C and those of Build::add_language().
 inline std::set<std::string>& source_extensions()
 {
-    static std::set<std::string> exts = {".cpp", ".cc", ".cxx", ".c++"};
+    static std::set<std::string> exts = {".cpp", ".cc", ".cxx", ".c++", ".c"};
     return exts;
 }
 
-inline bool is_cpp_source(const fs::path& p)
+inline bool is_source_file(const fs::path& p)
 {
     return source_extensions().contains(p.extension().string());
 }
@@ -1952,6 +2011,7 @@ class Target
         std::vector<std::string> args; // empty: copy inputs[0] to outputs[0]
         std::vector<std::string> inputs;
         std::vector<std::string> outputs;
+        std::shared_ptr<Target> tool = nullptr; // runs this executable with `args`
     };
 
     struct SourceFilter
@@ -1994,6 +2054,22 @@ class Target
         return *this;
     }
 
+    // Runs an executable of this build script, e.g. a code generator:
+    //     gen->add_command(bin2inc, {"font.ttf", out}, {"font.ttf"}, {out});
+    // It is built first, and the command runs again whenever the tool changed.
+    Target& add_command(std::shared_ptr<Target> tool, std::vector<std::string> args,
+                        const std::vector<fs::path>& inputs, const std::vector<fs::path>& outputs)
+    {
+        if (!tool || tool->kind() != Kind::Executable)
+        {
+            console().error("add_command() of '" + name_ + "': the tool must be an executable target");
+            std::exit(1);
+        }
+        add_command(std::move(args), inputs, outputs);
+        commands_.back().tool = tool;
+        return link(std::move(tool));
+    }
+
     // Copies a file (e.g. a resource next to the executable), whenever it changed.
     // A directory copies every file below it.
     Target& add_copy(const PathArg& from_path, const fs::path& to)
@@ -2016,13 +2092,13 @@ class Target
         return commands_;
     }
 
-    // Adds all C++ sources below `dir` (sorted, so the link order is deterministic) and
+    // Adds all C++ and C sources below `dir` (sorted, so the link order is deterministic) and
     // makes `dir` a public include directory.
     Target& add_sources(const PathArg& dir_path, const SourceFilter& filter)
     {
         return with_path(DeferredPath::Kind::Sources, dir_path, [this, filter](const fs::path& dir) {
             auto wanted = [&](const fs::path& p) {
-                return is_cpp_source(p) &&
+                return is_source_file(p) &&
                        std::none_of(filter.exclude.begin(), filter.exclude.end(), [&](const std::string& pattern) {
                            return glob_match(pattern, p.filename().generic_string()) ||
                                   glob_match(pattern, p.lexically_relative(dir).generic_string());
@@ -2049,6 +2125,7 @@ class Target
                          [this](const fs::path& p) { sources_.push_back(p.lexically_normal()); });
     }
 
+    // Linking an executable only means that it is built first, for commands that run it.
     Target& link(std::shared_ptr<Target> dep)
     {
         deps_.push_back(std::move(dep));
@@ -3260,6 +3337,17 @@ struct ImportedFlags
     }
 };
 
+// The link line of the CMake probe also has flags of the probe itself: it is a console
+// program (/SUBSYSTEM), built with some MSVC runtime (/MD, a compile flag that lld-link
+// rejects). Neither says anything about the imported libraries.
+inline bool probe_link_flag(const std::string& flag)
+{
+    const std::string low = str_lower(flag);
+    static const std::set<std::string> runtimes = {"mt", "mtd", "md", "mdd"};
+    return low.size() > 1 && (low[0] == '/' || low[0] == '-') &&
+           (low.substr(1).starts_with("subsystem:") || runtimes.contains(low.substr(1)));
+}
+
 // Compile time as a function of the source size: t = a * bytes^k, fitted in log space.
 // Measured on real projects k is small (~0.2): includes dominate, a file 10x larger
 // takes far less than 10x as long, so a linear "seconds per byte" is badly wrong.
@@ -4028,7 +4116,7 @@ inline std::vector<const Target*> link_order(const std::vector<std::shared_ptr<T
             for (auto it = deps.rbegin(); it != deps.rend(); ++it)
             {
                 const Target& t = **it;
-                if (!seen.insert(&t).second)
+                if (t.kind() == Kind::Executable || !seen.insert(&t).second)
                 {
                     continue;
                 }
@@ -4113,7 +4201,7 @@ class Planner
 
     void mark_pic(const Target& t)
     {
-        if (pic_targets_.insert(&t).second)
+        if (t.kind() != Kind::Executable && pic_targets_.insert(&t).second)
         {
             for (const auto& dep : t.deps())
             {
@@ -4225,6 +4313,13 @@ class Planner
             }
             append(compile_deps, command_jobs_[dep]);
         }
+        for (const auto& dep : t.deps())
+        {
+            if (dep->kind() == Kind::Executable) // a tool: the commands that run it wait for it
+            {
+                plan_target(*dep);
+            }
+        }
         command_jobs_[&t] = plan_commands(t, compile_deps);
         append(compile_deps, command_jobs_[&t]);
         append(deps, compile_deps);
@@ -4289,12 +4384,21 @@ class Planner
             job.type = JobType::Command;
             job.args = cmd.args;
             job.inputs = cmd.inputs;
+            if (cmd.tool)
+            {
+                job.args.insert(job.args.begin(), s_.layout.output(*cmd.tool).generic_string());
+            }
+            // the program it runs is an input too, if this build makes it
+            if (!job.args.empty() && producer(job.args[0]) >= 0 && !contains(job.inputs, job.args[0]))
+            {
+                job.inputs.push_back(job.args[0]);
+            }
             job.output = cmd.outputs[0];
             job.extra_outputs.assign(cmd.outputs.begin() + 1, cmd.outputs.end());
             job.deps = dep_command_jobs;
             // An input that another (already planned) job produces, e.g. a linked library of a
             // dependency, is waited for: commands can post-process build results.
-            for (const auto& in : cmd.inputs)
+            for (const auto& in : job.inputs)
             {
                 if (int id = producer(in); id >= 0 && !contains(job.deps, id))
                 {
@@ -6051,7 +6155,8 @@ class Dependencies
         append(f.system_include_dirs, imported.includes); // third party: no warnings
         append(f.defines, imported.defines);
         append(f.compile_flags, imported.compile);
-        append(f.link_flags, imported.link);
+        std::copy_if(imported.link.begin(), imported.link.end(), std::back_inserter(f.link_flags),
+                     [](const std::string& flag) { return !probe_link_flag(flag); });
     }
 
     // Part of the directory names, so changed settings never reuse a wrong build.
@@ -7214,13 +7319,27 @@ class Build
         return true;
     }
 
+    // Whether a command of this build runs the executable `exe`, e.g. a code generator.
+    bool is_tool(const Target& exe) const
+    {
+        const auto users = targets_where([&](const Target& t) {
+            return std::any_of(t.commands().begin(), t.commands().end(),
+                               [&](const Target::Command& c) { return c.tool.get() == &exe; });
+        });
+        return !users.empty();
+    }
+
     // Builds and starts an executable. Returns its exit code.
     int cmd_run(const Session& s, const std::string& name)
     {
         std::shared_ptr<Target> target = name.empty() ? nullptr : targets_.find(name);
         if (name.empty())
         {
-            const auto exes = targets_where([](const Target& t) { return t.kind() == Kind::Executable; });
+            auto exes = targets_where([](const Target& t) { return t.kind() == Kind::Executable; });
+            if (exes.size() > 1)
+            {
+                std::erase_if(exes, [this](const auto& t) { return is_tool(*t); });
+            }
             if (exes.size() != 1)
             {
                 console().error(exes.empty() ? "no executable target to run"

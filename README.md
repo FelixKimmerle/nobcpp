@@ -137,6 +137,21 @@ auto zlib = b.has_pkg_config("zlib") ? b.pkg_config("zlib") : b.cmake(...);
 
 `try_compile` (like CMake's `check_cxx_source_compiles`) and `has_header` compile with the active compiler and `b.flags.std`. Results are cached in `build/probes/` per compiler, flags and source, so probes cost nothing after the first run. Failed probes leave their compiler output in a `.log` next to it. `add_sources(dir, {.recursive = false, .exclude = {"*_demo.cpp"}})` excludes matching files.
 
+### C sources
+
+`.c` files next to C++ ones just work: `add_sources()` picks them up and they are compiled as C by the same compiler (`g++ -x c`, which runs the same C compiler as `gcc`; `cl /TC`). So there is no second compiler to configure, and `--cxx clang++` or a cross compiler applies to both. They get the target's flags except those only C++ knows (`-std=c++20`, `-fno-rtti`, ...). `b.flags.c_std = 11` (or per target) sets the C standard, without it the compiler's default is used.
+
+### Tools: running an executable of your own build
+
+```cpp
+auto embed = b.executable("embed", "tools");      // a code generator
+auto font = b.custom("font");
+font->add_command(embed, {"font.ttf", out}, {"font.ttf"}, {out});   // embed font.ttf <out>
+app->link(font);
+```
+
+The tool is built first, with the active profile, and the command reruns when its inputs or the tool change. Neither the tool nor what it links ends up in `app`. `run` without a name ignores tools.
+
 ### Other compilers (HIP, CUDA, ...)
 
 ```cpp

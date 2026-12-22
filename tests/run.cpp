@@ -401,6 +401,42 @@ int main(int argc, char** argv)
         }
     }
 
+    if (t.begin("mixed", "tests/fixtures/mixed"))
+    {
+        // -Werror is on: C++ flags on a C file, or a tool that gets linked, would fail the build
+        t.expect(t.nob({"run"}), 0, {"hello from data.txt count=3 c=201112"}, {},
+                 "C sources, a generator built and run by the same script; 'run' ignores the tool");
+        t.expect(t.nob({}), 0, {"everything up to date"}, {}, "and nothing is rebuilt afterwards");
+        t.write("src/clib/counter.h", nob::read_file(t.dir() / "src/clib/counter.h").value() + "\n");
+        t.replace("src/clib/counter.h", "COUNTER_STEP 1", "COUNTER_STEP 5");
+        t.expect(t.nob({"run"}), 0, {"src/clib/counter.c", "count=15"}, {}, "headers of C files are tracked");
+        t.replace("src/toollib/quote.cpp", "\"\\\"\" + text", "\"\\\"new \" + text");
+        t.expect(t.nob({"run"}), 0, {"new hello from data.txt"}, {"src/clib/counter.c"},
+                 "a changed tool runs its command again");
+        t.write("data.txt", "other data\n");
+        t.expect(t.nob({"run"}), 0, {"new other data"}, {"tools/embed.cpp"},
+                 "a changed input doesn't rebuild the tool");
+        t.expect(t.nob({"release", "build", "app"}), 0, {"tools/embed.cpp", "release: built"}, {},
+                 "building one target builds the tools it needs");
+        t.expect(t.nob({"tree"}), 0, {"embed (executable", "src/clib/counter.c"}, {}, "tree shows both");
+        if (nob::run_capture({"clang++", "--version"}).started)
+        {
+            t.expect(t.nob({"--cxx", "clang++ -stdlib=libstdc++", "run"}), 0, {"count=15 c=201112"}, {},
+                     "C sources with clang++, without its C++ options");
+        }
+
+        nob::Toolchain cl;
+        cl.cxx = {"cl"};
+        cl.family = nob::Family::Msvc;
+        nob::Flags flags;
+        flags.std = 20;
+        flags.c_std = 17;
+        const std::string c = nob::join(cl.compile_command(flags, "a.c", "a.obj", "", false), " ");
+        const std::string cpp = nob::join(cl.compile_command(flags, "a.cpp", "a.obj", "", false), " ");
+        t.check(c == "cl /nologo /std:c17 /TC /showIncludes /c a.c /Foa.obj", "command line of a C source with cl", c);
+        t.check(cpp == "cl /nologo /EHsc /std:c++20 /showIncludes /c a.cpp /Foa.obj", "and of a C++ source", cpp);
+    }
+
     if (t.begin("shared_lib", "examples/02_shared_lib"))
     {
         t.expect(t.nob({"run"}), 0, {"plugin says 42"}, {}, "static lib inside a shared lib");
@@ -651,6 +687,19 @@ int main(int argc, char** argv)
         t.replace("nobcpp.cpp", "greetlib::greetlib\"}", "greetlib::nope\"}");
         t.expect(t.nob({}), 1, {"dependency greetlib", "cmake import failed", "full log:"}, {},
                  "a broken dependency is reported with its log");
+    }
+
+    if (t.begin("import_flags", "examples/01_basic"))
+    {
+        // the CMake probe is a console program, a GUI program must not inherit that
+        for (const char* flag : {"/subsystem:console", "-SUBSYSTEM:CONSOLE", "/MT", "-MDd", "/MD"})
+        {
+            t.check(nob::probe_link_flag(flag), std::string("dropped from CMake imports: ") + flag);
+        }
+        for (const char* flag : {"-lm", "/opt/md/lib.a", "-md5", "user32.lib", "/DEBUG", "-", "md"})
+        {
+            t.check(!nob::probe_link_flag(flag), std::string("kept: ") + flag);
+        }
     }
 
     if (t.begin("nobcpp_deps", "examples/01_basic"))
