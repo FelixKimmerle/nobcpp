@@ -749,6 +749,26 @@ int main(int argc, char** argv)
                  "b.nobcpp(b.fetch(...)) fetches, auto-exports single library, builds and runs");
         t.expect(t.nob({"run"}), 0, {"everything up to date", "Hello, fetched!"}, {"fetching", "ready in"},
                  "second build reuses cached export without re-running child nobcpp");
+
+        // A scoped target compiles sources of a fetched dependency, not of <scope>/build/_deps
+        t.write("nobcpp.cpp",
+                "#include \"../../nobcpp.hpp\"\n"
+                "int main(int argc, char** argv) {\n"
+                "    nob::rebuild_self(__FILE__, argc, argv, {\"../../nobcpp.hpp\"});\n"
+                "    nob::Build b(argc, argv);\n"
+                "    b.flags.std = 20;\n"
+                "    auto src = b.fetch(\"git_greeter\", {.git = \"" +
+                    git_lib.generic_string() +
+                    "\"});\n"
+                    "    auto greeter = b.scope(\"sub\").static_lib(\"greeter\", *src / \"src/greeter\");\n"
+                    "    b.nobcpp(\"../../repos/local_greeter/\", {.targets = {\"greeter\"}});\n"
+                    "    b.executable(\"app\", \"src/app\")->link(greeter);\n"
+                    "    return b.run();\n"
+                    "}\n");
+        t.expect(t.nob({"run"}), 0, {"git_greeter/src/greeter/greeter.cpp", "Hello, fetched!"}, {"cannot read"},
+                 "a target of a scope can use sources of a fetched dependency");
+        t.expect(t.nob({"tree"}), 0, {"local_greeter (imported"}, {},
+                 "b.nobcpp(\"dir/\") is named after the directory");
     }
 
     if (t.begin("regressions", "examples/01_basic"))
