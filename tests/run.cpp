@@ -418,7 +418,10 @@ int main(int argc, char** argv)
                  "a changed input doesn't rebuild the tool");
         t.expect(t.nob({"release", "build", "app"}), 0, {"tools/embed.cpp", "release: built"}, {},
                  "building one target builds the tools it needs");
-        t.expect(t.nob({"tree"}), 0, {"embed (executable", "src/clib/counter.c"}, {}, "tree shows both");
+        const Result tree = t.nob({"tree"});
+        t.expect(tree, 0, {"embed (executable", "src/clib/counter.c"}, {}, "tree shows both");
+        t.check(tree.output.find("embed (executable") == tree.output.rfind("embed (executable"),
+                "a tool that several commands run is listed once", tree.output);
         if (nob::run_capture({"clang++", "--version"}).started)
         {
             t.expect(t.nob({"--cxx", "clang++ -stdlib=libstdc++", "run"}), 0, {"count=15 c=201112"}, {},

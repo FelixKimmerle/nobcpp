@@ -2170,7 +2170,7 @@ class Target
         }
         add_command(std::move(args), inputs, outputs);
         commands_.back().tool = tool;
-        return link(std::move(tool));
+        return contains(deps_, tool) ? *this : link(std::move(tool));
     }
 
     // Copies a file (e.g. a resource next to the executable), whenever it changed.

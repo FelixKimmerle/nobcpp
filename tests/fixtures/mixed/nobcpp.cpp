@@ -21,6 +21,7 @@ int main(int argc, char** argv)
     const auto generated = b.output_dir() / "generated";
     auto gen = b.custom("gen");
     gen->add_command(embed, {"data.txt", (generated / "data.inc").string()}, {"data.txt"}, {generated / "data.inc"});
+    gen->add_command(embed, {"data.txt", (generated / "again.inc").string()}, {"data.txt"}, {generated / "again.inc"});
 
     auto clib = b.static_lib("clib", "src/clib");
     clib->flags.compile_flags = {"-fno-rtti"}; // C++ only, gcc -Werror rejects it for C
